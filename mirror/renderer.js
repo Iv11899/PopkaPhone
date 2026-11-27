@@ -32,7 +32,8 @@ const CABLE = '10.77.0.1';
 const PORT = 8478;
 const T = { HELLO: 1, VIDEO: 2, PONG: 3, ROUTE: 4, SWITCH: 9, PING: 10, TOUCH: 11, SCROLL: 12, KEY: 13, KEYFRAME: 14,
   NAV: 15, VIEWER: 16, MODE: 17, POINTER: 18, JOIN: 19, USE: 20, INPUT: 21, DESKSIZE: 22, WANT: 23, AWAY: 27,
-  REVEAL: 28, AWAYSHOWN: 29, WAKE: 30, SCREEN: 32, CURSOR: 34, SCREENS: 38, SHOW: 39, CURSORAT: 40, WALLPAPER: 41 };
+  REVEAL: 28, AWAYSHOWN: 29, WAKE: 30, SCREEN: 32, CURSOR: 34, LAYOUT: 36, SCREENS: 38, SHOW: 39, CURSORAT: 40,
+  WALLPAPER: 41 };
 // форма курсора стола (Cursor, stream_protocol.h CursorShape) — системным курсором macOS: края окон, текст, ссылки
 const CURSOR_CSS = ['default', 'pointer', 'text', 'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize', 'move',
   'grabbing', 'progress', 'not-allowed', 'crosshair', 'none'];
@@ -264,6 +265,7 @@ function open(way, use) {
     send(T.WANT, Buffer.from(JSON.stringify({ codec: 'hevc', fps: screenHz(), lock: true })));
     syncDesk(true);   // форма стола — раньше выбора стола: телефон пришлёт один Hello уже нужного размера
     send(T.MODE, Buffer.from([mode === 'desktop' ? 1 : 0]));
+    send(T.LAYOUT, Buffer.from([deskLayout]));   // раскладка клавиатуры стола — её держит это окно (Layout)
   }
   pingOn(me);
 }
@@ -474,6 +476,8 @@ function handle(me, type, body) {
     const r = frameRect();
     guestEl.style.display = body[0] && !wallOn ? 'block' : 'none';
     guestEl.style.transform = `translate(${r.left + body.readFloatLE(1) * r.width - 3}px, ${r.top + body.readFloatLE(5) * r.height - 2}px)`;
+  } else if (type === T.LAYOUT) {   // стол просит раскладку (щелчок по EN / RU на его панели) — поставить и ответить
+    setLayout(body[0] ? 1 : 0);
   } else if (type === T.SCREEN) {   // настройки экрана стола: нам — часы заставки (есть ли, где, ширина стола)
     try {
       const c = JSON.parse(body.toString());
@@ -832,6 +836,29 @@ const KEY_V = 0x56, KEY_H = 0x48, ALT_BACKSPACE = [0x01000003, 0x08000000];
 const SHIFT = 0x02000000, CTRL = 0x04000000, ALT = 0x08000000;
 const mods = (e) => (e.shiftKey ? SHIFT : 0) | (e.ctrlKey || e.metaKey ? CTRL : 0) | (e.altKey ? ALT : 0);
 
+// Раскладка клавиатуры стола (Layout, stream_protocol.h): её держит это окно, а не macOS — стол её показывает на
+// панели (EN / RU) и просит сменить щелчком. Помним между запусками. RU — буквы с физической клавиши (e.code), как
+// приставка (key_layout.h): раскладка самого Mac значения не имеет
+let deskLayout = (() => { try { return localStorage.getItem('naomi.layout') === '1' ? 1 : 0; } catch { return 0; } })();
+function setLayout(v) {
+  deskLayout = v ? 1 : 0;
+  try { localStorage.setItem('naomi.layout', String(deskLayout)); } catch {}
+  send(T.LAYOUT, Buffer.from([deskLayout]));   // ответ столу — подпись на панели сменится
+}
+// физическая клавиша → [без Shift, с Shift] в раскладке RU (ЙЦУКЕН)
+const RU_MAP = {
+  Backquote: ['ё', 'Ё'], Digit1: ['1', '!'], Digit2: ['2', '"'], Digit3: ['3', '№'], Digit4: ['4', ';'],
+  Digit5: ['5', '%'], Digit6: ['6', ':'], Digit7: ['7', '?'], Digit8: ['8', '*'], Digit9: ['9', '('],
+  Digit0: ['0', ')'], Minus: ['-', '_'], Equal: ['=', '+'],
+  KeyQ: ['й', 'Й'], KeyW: ['ц', 'Ц'], KeyE: ['у', 'У'], KeyR: ['к', 'К'], KeyT: ['е', 'Е'], KeyY: ['н', 'Н'],
+  KeyU: ['г', 'Г'], KeyI: ['ш', 'Ш'], KeyO: ['щ', 'Щ'], KeyP: ['п', 'П'], BracketLeft: ['х', 'Х'],
+  BracketRight: ['ъ', 'Ъ'], Backslash: ['\\', '/'],
+  KeyA: ['ф', 'Ф'], KeyS: ['ы', 'Ы'], KeyD: ['в', 'В'], KeyF: ['а', 'А'], KeyG: ['п', 'П'], KeyH: ['р', 'Р'],
+  KeyJ: ['о', 'О'], KeyK: ['л', 'Л'], KeyL: ['д', 'Д'], Semicolon: ['ж', 'Ж'], Quote: ['э', 'Э'],
+  KeyZ: ['я', 'Я'], KeyX: ['ч', 'Ч'], KeyC: ['с', 'С'], KeyV: ['м', 'М'], KeyB: ['и', 'И'], KeyN: ['т', 'Т'],
+  KeyM: ['ь', 'Ь'], Comma: ['б', 'Б'], Period: ['ю', 'Ю'], Slash: ['.', ','],
+};
+
 function key(down, qtKey, modifiers, text) {
   const t = Buffer.from(text || '', 'utf8');
   const b = Buffer.alloc(9 + t.length);
@@ -913,7 +940,11 @@ function onKey(e, down) {
     return;
   }
   if (QT_KEY[e.key]) key(down, QT_KEY[e.key], mods(e), e.key === 'Enter' ? '\r' : e.key === 'Tab' ? '\t' : '');
-  else if (e.key.length === 1 || [...e.key].length === 1) key(down, 0, 0, e.key);   // буква с раскладки Mac
+  else if (e.key.length === 1 || [...e.key].length === 1) {
+    // раскладка RU — своя (её держит окно): буква с физической клавиши; EN — как напечатал Mac
+    const ru = deskLayout === 1 ? RU_MAP[e.code] : null;
+    key(down, 0, 0, ru ? (e.shiftKey ? ru[1] : ru[0]) : e.key);
+  }
 }
 window.addEventListener('keydown', (e) => onKey(e, true));
 window.addEventListener('keyup', (e) => onKey(e, false));
