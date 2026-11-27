@@ -18,6 +18,7 @@ ShellCompositor {
         sizeFollowsWindow: true
         window: Window {
             visible: true
+            visibility: Window.FullScreen   // NP1 nested: без полноэкранного окна UT шлёт SIGSTOP, окно 0x0
             color: Theme.canvas
             ShellView { id: shell; anchors.fill: parent }
         }

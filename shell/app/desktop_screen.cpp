@@ -7,6 +7,7 @@
 #include <QImage>
 #include <QLoggingCategory>
 #include <QOffscreenSurface>
+#include <QWindow>
 #include <QOpenGLContext>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -509,16 +510,37 @@ bool DesktopScreen::init()
     f.setGreenBufferSize(8);
     f.setBlueBufferSize(8);
     f.setAlphaBufferSize(8);
+    f.setDepthBufferSize(24);
+    f.setStencilBufferSize(8);
+    // QRhi для стола делает скрытый буфер по requestedFormat окна: пусть конфиг EGL совпадает с конфигом
+    // контекста, иначе makeCurrent на hybris (Android META-EGL) отвечает EGL_BAD_MATCH
+    m_window->setFormat(f);
     m_context = new QOpenGLContext(this);
     m_context->setFormat(f);
-    m_surface = new QOffscreenSurface(nullptr, this);
-    m_surface->setFormat(f);
-    m_surface->create();
+    auto *offscreen = new QOffscreenSurface(nullptr, this);
+    offscreen->setFormat(f);
+    offscreen->create();
+    m_surface = offscreen;
     if (m_context->create())
         if (QOpenGLContext *high = highPriorityContext(m_context, this)) {
             delete m_context;
             m_context = high;
         }
+    if (!m_context->isValid() || !m_context->makeCurrent(m_surface)) {
+        // Вложенный запуск под Lomiri (hybris wayland EGL): буфер без окна не встал — подокно 1×1
+        qCWarning(lcDesktop, "GL стола: буфер без окна не встал (0x%x) — подокно 1×1", eglGetError());
+        m_context->doneCurrent();
+        if (QWindow *phone = m_phone) {
+            auto *stub = new QWindow(phone);
+            stub->setFlags(Qt::FramelessWindowHint | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus);
+            stub->setGeometry(0, 0, 1, 1);
+            stub->setFormat(f);
+            stub->create();
+            stub->setVisible(true);
+            m_stub = stub;
+            m_surface = stub;
+        }
+    }
     if (!m_context->isValid() || !m_context->makeCurrent(m_surface)) {
         qCWarning(lcDesktop, "контекст GL для стола не создан");
         return false;
