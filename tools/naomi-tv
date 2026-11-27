@@ -1,0 +1,143 @@
+#!/bin/bash
+# НаомиФон → Android TV / проектор: установка приложения и сопряжение с телефоном.
+# Телевизор/приставка (Mi Stick, проектор) должны быть в той же Wi-Fi сети, что и телефон.
+#
+#   ./naomi-tv.sh connect АДРЕС[:5555]   подключиться по сетевому ADB («Отладка по сети» на устройстве)
+#   ./naomi-tv.sh wpair АДРЕС:ПОРТ       Android 11+: «Беспроводная отладка» → «Сопряжение устройства» —
+#                                        введите адрес:порт с экрана, затем код с экрана
+#   ./naomi-tv.sh install                поставить приложение NaomiTablet.apk
+#   ./naomi-tv.sh pair tv                сопрячь как ТЕЛЕВИЗОР (порты 8491+8492, дежурный, включение со стола)
+#   ./naomi-tv.sh pair projector         сопрячь как ПРОЕКТОР (порт 8490)
+#   ./naomi-tv.sh access on              служба ТВ (кнопка пульта, включение со стола, сеть во сне)
+#   ./naomi-tv.sh run | stop             открыть | закрыть приложение
+#   ./naomi-tv.sh keys [СЕК]             коды кнопок пульта (для выбора «своей» кнопки)
+#   ./naomi-tv.sh button KEY [SCAN]      назначить кнопку пульта, открывающую приложение (off — никакая)
+#   ./naomi-tv.sh status | log [СЕК]     состояние | журнал приложения
+#   ./naomi-tv.sh all АДРЕС tv           connect + install + pair + access on — всё сразу
+#
+# Нужны: adb (brew install --cask android-platform-tools) и ssh к телефону (ключ из NaomiMirror-mac
+# кладётся рядом в private/ssh/, либо спросит пароль phablet).
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APK="$HERE/NaomiTablet.apk"
+PKG="com.popka.naomiphone.tablet"
+SERVICE="$PKG/$PKG.TvService"
+PHONE="${NAOMI_PHONE:-100.116.255.59}"
+
+SSH=(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8)
+if [ -f "$HERE/private/ssh/naomiphone_ed25519" ]; then
+    SSH+=(-i "$HERE/private/ssh/naomiphone_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
+          -o HostKeyAlias=naomiphone -o UserKnownHostsFile="$HERE/private/ssh/known_hosts")
+fi
+
+need_adb() { command -v adb >/dev/null || { echo "нет adb: brew install --cask android-platform-tools"; exit 1; }; }
+
+need_device() {
+    need_adb
+    local state
+    state=$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')
+    [ -n "$state" ] || { echo "устройство не на связи: сначала ./naomi-tv.sh connect АДРЕС"; exit 1; }
+    export ANDROID_SERIAL="${ANDROID_SERIAL:-$state}"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+connect)
+    need_adb
+    addr="${1:?укажите адрес: ./naomi-tv.sh connect 192.168.31.X}"
+    [[ "$addr" == *:* ]] || addr="$addr:5555"
+    out=$(adb connect "$addr" 2>&1)
+    echo "$out"
+    if adb devices | awk 'NR>1{print $1, $2}' | grep -q "^$addr unauthorized$"; then
+        echo "на экране устройства — «Разрешить отладку?» → «Всегда разрешать с этого компьютера»"; exit 1
+    fi
+    adb devices | grep -q "^$addr" || { echo "не подключилось. Android 11+? Тогда: «Беспроводная отладка» на
+устройстве → ./naomi-tv.sh wpair АДРЕС:ПОРТ (с экрана сопряжения), затем connect с ПОРТОМ ИЗ ГЛАВНОГО ЭКРАНА отладки"; exit 1; }
+    echo "на связи: $addr"
+    ;;
+wpair)
+    need_adb
+    addr="${1:?./naomi-tv.sh wpair АДРЕС:ПОРТ — адрес и порт с экрана «Сопряжение устройства»}"
+    adb pair "$addr"
+    echo "сопряжено. Теперь: ./naomi-tv.sh connect АДРЕС:ПОРТ (порт — с главного экрана «Беспроводная отладка»)"
+    ;;
+install)
+    need_device
+    adb install -r "$APK"
+    ;;
+pair)
+    need_device
+    role="${1:?pair tv — телевизор (Mi Stick) | pair projector — проектор}"
+    case "$role" in tv|projector) ;; *) echo "pair tv|projector"; exit 1;; esac
+    kv=$("${SSH[@]}" "phablet@$PHONE" "/home/phablet/.local/bin/naomi-relay --fingerprint") \
+        || { echo "телефон не ответил по ssh ($PHONE)"; exit 1; }
+    fp=$(grep '^fingerprint=' <<<"$kv" | cut -d= -f2)
+    token=$(grep "^token_${role}=" <<<"$kv" | cut -d= -f2)
+    addrs=$(grep '^addrs=' <<<"$kv" | cut -d= -f2)
+    [ -n "$fp" ] && [ -n "$token" ] && [ -n "$addrs" ] || { echo "телефон: не те данные сопряжения"; exit 1; }
+    hosts=$(tr ' ' ',' <<<"$addrs")
+    if [ "$role" = tv ]; then
+        conf=$(printf 'hosts=%s\nport=8491\nagent=8492\nfingerprint=%s\ntoken=%s\n' "$hosts" "$fp" "$token")
+    else
+        conf=$(printf 'hosts=%s\nport=8490\nfingerprint=%s\ntoken=%s\n' "$hosts" "$fp" "$token")
+    fi
+    printf '%s' "$conf" | adb shell "run-as $PKG sh -c 'mkdir -p files && chmod 700 files &&
+        cat > files/pair.conf && chmod 600 files/pair.conf'"
+    echo "сопряжено ($role): телефон $hosts, отпечаток ${fp:0:23}…"
+    echo "откройте приложение: ./naomi-tv.sh run"
+    ;;
+access)
+    need_device
+    what="${1:?access on|off}"
+    cur=$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')
+    if [ "$what" = on ]; then
+        adb shell appops set $PKG APP_AUTO_START allow || true
+        case ":$cur:" in *":$SERVICE:"*) ;; *)
+            new=$(tr ':' '\n' <<<"$cur" | grep -v '^null$' | { cat; echo "$SERVICE"; } | paste -sd: -)
+            adb shell settings put secure enabled_accessibility_services "$new";; esac
+        adb shell settings put secure accessibility_enabled 1
+        adb shell dumpsys deviceidle whitelist "+$PKG" >/dev/null
+        echo "служба ТВ включена: кнопка пульта и включение со стола; сеть во сне оставлена"
+    else
+        new=$(tr ':' '\n' <<<"$cur" | grep -v "^$SERVICE$" | paste -sd: -)
+        adb shell settings put secure enabled_accessibility_services "$new"
+        adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null || true
+        echo "служба ТВ выключена"
+    fi
+    ;;
+run)   need_device; adb shell am start -n "$PKG/.MainActivity" ;;
+stop)  need_device; adb shell am force-stop "$PKG" ;;
+keys)
+    need_device
+    secs="${1:-20}"
+    echo "$secs с нажимайте кнопку пульта…"
+    timeout "$secs" adb logcat -v time -s NaomiTvKeys:V 2>/dev/null || true
+    timeout "$secs" adb shell "getevent -lt" 2>/dev/null | grep -i key | tail -20 || true
+    ;;
+button)
+    need_device
+    if [ "${1:-}" = off ]; then adb shell "run-as $PKG rm -f files/tv.conf"; echo "кнопка: никакая"; exit 0; fi
+    key="${1:?button KEY [SCAN] — коды из ./naomi-tv.sh keys}"
+    conf="key=$key"; [ $# -ge 2 ] && conf="$conf
+scan=$2"
+    printf '%s\n' "$conf" | adb shell "run-as $PKG sh -c 'cat > files/tv.conf'"
+    echo "кнопка пульта назначена: $key"
+    ;;
+status)
+    need_device
+    adb shell settings get secure enabled_accessibility_services | tr ':' '\n' | grep -q "$SERVICE" \
+        && echo "служба: включена" || echo "служба: выключена (./naomi-tv.sh access on)"
+    adb shell "run-as $PKG ls files/" 2>/dev/null | grep -q pair.conf \
+        && echo "сопряжение: есть" || echo "сопряжение: нет (./naomi-tv.sh pair tv)"
+    adb shell dumpsys power | grep -m1 "mWakefulness=" || true
+    ;;
+log)   need_device; timeout "${1:-30}" adb logcat -v time -s NaomiTablet:V AndroidRuntime:E ;;
+all)
+    addr="${1:?./naomi-tv.sh all АДРЕС tv|projector}"; role="${2:?tv|projector}"
+    "$0" connect "$addr" && "$0" install && "$0" pair "$role"
+    [ "$role" = tv ] && "$0" access on || true
+    echo "готово: приложение «НаомиФон» на устройстве, сопряжено как $role"
+    ;;
+*)
+    sed -n '2,20p' "$0" ;;
+esac
