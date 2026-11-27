@@ -1,6 +1,7 @@
 // Меню под буквой N — как system_popover_draw в bcdesk: «01 NAOMIOS» с четырьмя кнопками (закрыть принудительно,
-// настройки, перезагрузить, закрыть сессию) и «02 APP» — плитки программ: GAME, WEB, FILES, ANDROID, TERMINAL, CLAUDE (плиток
-// TORRENT и POPKATV НаомиОС здесь нет — убраны по просьбе пользователя 21 ноября 2026). Черта снизу плитки — окна
+// настройки, перезагрузить, закрыть сессию) и «02 APP» — плитки программ: GAME, WEB, FILES, ANDROID, TERMINAL, KIMI (плиток
+// TORRENT и POPKATV НаомиОС здесь нет — убраны по просьбе пользователя 21 ноября 2026; CLAUDE заменён на KIMI 28 ноября
+// 2026, docs/KIMI.md). Черта снизу плитки — окна
 // открыты, вполсилы — свёрнуты (как app_tile). WEB — браузер стола (docs/WEB.md), FILES — «Файлы», шестерёнка — «Настройки» стола, «перезагрузить» телефон — как в НаомиОС, со второго нажатия (первое красит
 // кнопку красным и ждёт 4 с, SYS_CONFIRM_MS), и «закрыть сессию» — выйти из дока, как плиткой «трансляция» в шторке
 // телефона (вместо «выключить» НаомиОС — просьба пользователя 17 ноября 2026; вернуться — клавишей у приставки):
@@ -11,9 +12,9 @@
 // (плитка горит, пока он открыт; помнится до перезапуска оболочки; открыли один — другой закрылся). «03 GAMES» — игры
 // из папок ~/Games (появляются сами, как только файл положили): строка — грань слева (янтарь — игра идёт, серая — нет),
 // значок, имя, справа — система; щелчок — запустить или показать. «03 ANDROID» — приложения Android: так же, значок
-// приложения 32; в шильдике — число, справа — «Настройки» Android и Google Play (на месте значка Steam).
+// приложения 32; в шильдике — число, справа — «Настройки» Android и магазин (Aurora Store; Google Play был до microG).
 //   TERMINAL (docs/TERMINAL.md) — «Терминал» стола; черта снизу — окно на виду, вполсилы — свёрнуто, как у FILES.
-//   CLAUDE (docs/CLAUDE.md) — Claude Desktop для Linux; черта — так же.
+//   KIMI (docs/KIMI.md) — Kimi окном стола (веб-программа Naomi Web); черта — так же.
 import QtQuick
 
 Item {
@@ -25,8 +26,8 @@ Item {
     signal termClicked()
     property real webOpen: 0
     signal webClicked()
-    property real claudeOpen: 0
-    signal claudeClicked()
+    property real kimiOpen: 0
+    signal kimiClicked()
     // игры: [{path, name, system, label}] (naomiGames.games); gameRunning — файл идущей игры, gameOpen — её окно: 1 на
     // виду, 0,5 свёрнуто или ещё запускается
     property var games: []
@@ -163,7 +164,7 @@ Item {
     readonly property var tiles: [
         { label: "GAME", glyph: "gamepad", game: true }, { label: "WEB", glyph: "globe", web: true },
         { label: "FILES", glyph: "folder", files: true }, { label: "ANDROID", glyph: "android", android: true },
-        { label: "TERMINAL", glyph: "term", term: true }, { label: "CLAUDE", glyph: "claude", claude: true }]
+        { label: "TERMINAL", glyph: "term", term: true }, { label: "KIMI", glyph: "kimi", kimi: true }]
     readonly property int perRow: 5   // APP_TILES_PER_ROW
     readonly property int tileS: Math.floor((innerW - (perRow - 1) * DeskStyle.tileGap) / perRow)
     readonly property int tileRows: Math.ceil(tiles.length / perRow)
@@ -198,7 +199,7 @@ Item {
                     readonly property real dy: tileTap.pressed ? 1 : 0
                     readonly property real open: modelData.files ? menu.filesOpen : modelData.android ? menu.androidLit
                                                  : modelData.term ? menu.termOpen : modelData.web ? menu.webOpen
-                                                 : modelData.game ? menu.gameOpen : modelData.claude ? menu.claudeOpen : 0
+                                                 : modelData.game ? menu.gameOpen : modelData.kimi ? menu.kimiOpen : 0
                     // плитка горит, пока открыт её модуль «03»
                     readonly property bool lit: !!modelData.android && menu.androidShown || !!modelData.game && menu.gamesShown
                     Rectangle {
@@ -257,8 +258,8 @@ Item {
                                 menu.termClicked()
                             else if (tile.modelData.web)
                                 menu.webClicked()
-                            else if (tile.modelData.claude)
-                                menu.claudeClicked()
+                            else if (tile.modelData.kimi)
+                                menu.kimiClicked()
                         }
                     }
                 }
@@ -424,7 +425,7 @@ Item {
             y: DeskStyle.padY
             spacing: DeskStyle.sysIconGap
             IconButton { glyph: "gear"; onActivated: menu.androidActivated("com.android.settings") }
-            IconButton { glyph: "play"; onActivated: menu.androidActivated("com.android.vending") }
+            IconButton { glyph: "play"; onActivated: menu.androidActivated("com.aurora.store") }   // магазин — Aurora Store (microG)
         }
         Text {   // пусто — подсказка, как «игр без steam пока нет» (bt_hint: моно, приглушённым)
             visible: menu.androidApps.length === 0
@@ -432,7 +433,7 @@ Item {
             y: DeskStyle.padY + menu.icon + 10 + 2
             width: menu.innerW
             wrapMode: Text.WordWrap
-            text: naomiAndroid.installed ? "приложений пока нет — поставь их в google play" : "android не настроен"
+            text: naomiAndroid.installed ? "приложений пока нет — поставь их в aurora store" : "android не настроен"
             font.family: DeskStyle.mono
             font.pixelSize: 12   // N_META − 0,5 (размер у Qt целый)
             color: DeskStyle.muted
