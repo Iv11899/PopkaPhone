@@ -1,0 +1,12 @@
+#!/bin/sh
+# Kimi на столе НаомиФона (docs/KIMI.md): веб-программа Naomi Web своим окном — одна страница во всё окно, свой
+# профиль (~/.local/share/naomi/webapp/Kimi), вход и настройки сайта отдельно от браузера. Оболочка запускает этот
+# файл (Desktop.qml, naomiApps.run("kimi", …, freeze = false)), тот через exec — naomi-web: тот же pid, по нему стол и
+# узнаёт окно (метка NAOMI_DESK_APP — в окружении). Путь к naomi-web — рядом с naomi-shell, как у оболочки
+# (app_launcher.cpp: applicationDirPath() + "/../apps").
+set -e
+BIN="$HOME/src/popkaphone/shell/build/apps/web/naomi-web"
+# На NP1 у WebEngine вложенного стола EGL/ZINK не поднимается (MESA: failed to choose pdev): процесс жил, а окно так и
+# не создавалось. С программным Quick-окном (процессор, как у Chromium в docs/CLAUDE.md) окно и страница появляются.
+export QT_QUICK_BACKEND=software
+exec "$BIN" --app https://www.kimi.com --name Kimi
