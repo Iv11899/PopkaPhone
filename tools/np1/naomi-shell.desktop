@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NaomiShell
+Comment=PopkaPhone nested shell
+Exec=/home/phablet/src/popkaphone/run-nested.sh
+Terminal=false
+X-Lomiri-Touch=true
