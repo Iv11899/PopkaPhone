@@ -7,10 +7,10 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
-SDK="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
+SDK="${ANDROID_HOME:-${HOME}/android-sdk}"
 BT="$SDK/build-tools/35.0.0"
 JAR="$SDK/platforms/android-34/android.jar"
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
+export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home -v 17 2>/dev/null || echo /usr/lib/jvm/java-17-openjdk-amd64)}"
 export PATH="$JAVA_HOME/bin:$PATH"
 OUT="$HERE/build"
 KEYS="$ROOT/private/tablet"
