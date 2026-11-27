@@ -39,9 +39,9 @@ Battery::Battery(QObject *parent)
     const QDir dir("/sys/class/thermal");
     for (const QString &z : dir.entryList({"thermal_zone*"}, QDir::Dirs)) {
         const QByteArray type = readSys(dir.filePath(z + "/type"));
-        if (type == "cpu-1-max-step")
+        if (type == "cpu-1-max-step" || type == "cpuss-0-usr")   // NP1: агрегат кластеров
             m_cpuZone = dir.filePath(z + "/temp");
-        else if (type == "skin-therm")
+        else if (type == "skin-therm" || type == "sdm-skin-therm-usr")   // NP1: корпус
             m_skinZone = dir.filePath(z + "/temp");
     }
 
@@ -83,9 +83,15 @@ void Battery::apply(const QVariantMap &upower)
 QVariantMap Battery::Sample() const
 {
     const QString b = BATTERY, usb = USB;
+    // NP1: current_avg у датчика нет — из средней мощности (мкВт/мкВ = мкА; здесь — сразу мА)
+    const long long avgMa = QFile::exists(b + "current_avg")
+        ? sysNum(b + "current_avg") / 1000
+        : sysNum(b + "current_now") / 1000;   // power_avg на NP1 в других единицах — берём мгновенный ток
+    // NP1: у power_supply usb нет input_current_now — берём current_now
+    const char *const usbCurrent = QFile::exists(usb + "input_current_now") ? "input_current_now" : "current_now";
     return {
         {"currentMa", sysNum(b + "current_now") / 1000},
-        {"currentAvgMa", sysNum(b + "current_avg") / 1000},   // среднее датчика — с него начинать сглаживание
+        {"currentAvgMa", avgMa},   // среднее датчика — с него начинать сглаживание
         {"voltageMv", sysNum(b + "voltage_now") / 1000},
         {"batteryC", sysNum(b + "temp") / 10.0},
         {"cpuC", readSys(m_cpuZone).toDouble() / 1000},
@@ -97,7 +103,7 @@ QVariantMap Battery::Sample() const
         {"cycles", sysNum(b + "cycle_count")},
         {"toFullS", sysNum(b + "time_to_full_avg")},
         {"toEmptyS", sysNum(b + "time_to_empty_avg")},
-        {"inputMa", sysNum(usb + "input_current_now") / 1000},
+        {"inputMa", sysNum(usb + usbCurrent) / 1000},
         {"inputMv", sysNum(usb + "voltage_now") / 1000},
     };
 }

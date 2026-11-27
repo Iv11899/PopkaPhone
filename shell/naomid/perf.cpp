@@ -17,8 +17,10 @@ namespace {
 
 // Пол частоты по группам ядер SM7250 (кГц): малые A55 (policy0), большое A76 (policy6), главное A76 (policy7) —
 // ступени из scaling_available_frequencies, около 3/4 наибольшей. Замер 17 ноября 2026 (docs/DESKTOP.md)
+// NP1 (SM7325): малые A55 (policy0, макс 1804800), большие A78 (policy4, макс 2400000),
+// главное A78 (policy7, макс 2515200) — ступени около 3/4 наибольшей (была SM7250: policy0/6/7)
 const struct { const char *policy; const char *floor; } kFloors[] = {
-    {"policy0", "1363200"}, {"policy6", "1478400"}, {"policy7", "1766400"}};
+    {"policy0", "1324800"}, {"policy4", "1900800"}, {"policy7", "1862400"}};
 const char kCpufreq[] = "/sys/devices/system/cpu/cpufreq/";
 // группа планировщика оболочки: schedtune подключает shell-prepare (/dev/stune)
 const char kStune[] = "/dev/stune";

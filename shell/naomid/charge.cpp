@@ -173,6 +173,8 @@ void Charge::setCal(Cal phase, bool isNew)
 // успехом. Порядок start = 0 → stop → start проходит из любой прежней пары; потом — перечитать
 bool Charge::writeLevels(int stopLevel, int startLevel)
 {
+    if (!QFile::exists(CHARGER))
+        return true;   // NP1: google,charger нет — порогами не управляем (у пользователя свой battery-limit)
     const QString c = CHARGER;
     if (sysNum(c + "charge_stop_level", -1) == stopLevel && sysNum(c + "charge_start_level", -1) == startLevel)
         return true;
@@ -194,6 +196,8 @@ bool Charge::writeLevels(int stopLevel, int startLevel)
 void Charge::applyDefender()
 {
     const QString path = QString(CHARGER) + "bd_temp_dry_run";
+    if (!QFile::exists(path))
+        return;   // NP1: нет google,charger — ядерного TEMP-DEFEND нет
     const QByteArray want = defender() ? "0" : "1";
     if (readSys(path) != want && !writeSys(path, want))
         qCWarning(lcCharge, "bd_temp_dry_run не записать");
@@ -206,10 +210,15 @@ void Charge::tick()
     const int level = int(sysNum(b + "capacity", -1));
     if (level < 0)
         return;   // нет батареи — нечего вести
-    const bool plugged = readSys(USB_PRESENT) == "1";
+    // NP1: у power_supply usb нет present — по online
+    const bool plugged = readSys(USB_PRESENT) == "1"
+        || (!QFile::exists(USB_PRESENT) && readSys("/sys/class/power_supply/usb/online") == "1");
     const double tempC = sysNum(b + "temp") / 10.0;
     const int ocvMv = int(sysNum(b + "voltage_ocv") / 1000);
-    const int avgMa = int(sysNum(b + "current_avg") / 1000);   // + заряд, − разряд
+    // NP1: current_avg нет — из средней мощности (знак у power_avg — направление тока)
+    const int avgMa = QFile::exists(b + "current_avg")
+        ? int(sysNum(b + "current_avg") / 1000)
+        : int(sysNum(b + "power_avg") * 1000 / (sysNum(b + "voltage_ocv") ? sysNum(b + "voltage_ocv") : 1));   // + заряд, − разряд
 
     // новая батарея — другой серийный номер, увиденный три прохода подряд (память батареи читается и с мусором):
     // первый заряд до 100 %, чтобы датчик выучил ёмкость
