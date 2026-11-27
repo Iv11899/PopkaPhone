@@ -525,8 +525,8 @@ Item {
                 desk.winArrived(toplevel, xdgSurface)
                 return
             }
-            if (app === "claude") { // окно Claude (Electron, docs/CLAUDE.md)
-                desk.claudeArrived(toplevel, xdgSurface)
+            if (app === "kimi") {  // окно Kimi (naomi-web --app, docs/KIMI.md)
+                desk.kimiArrived(toplevel, xdgSurface)
                 return
             }
             const w = webWindowComponent.createObject(windows, {
@@ -569,8 +569,8 @@ Item {
                 desk.gameExited(code)
                 return
             }
-            if (pid === desk.claudePid) {
-                desk.claudePid = -1
+            if (pid === desk.kimiPid) {
+                desk.kimiPid = -1
                 return
             }
             if (pid !== desk.webPid)
@@ -1002,43 +1002,44 @@ Item {
         w.takeFocus()
     }
 
-    // ---------- Claude (docs/CLAUDE.md) ----------
-    // Claude Desktop для Linux (Electron; ~/naomi/opt/claude-desktop — tools/naomi claude) — программа стола, которую ядро
-    // не морозит: стол не смотрят, а его задачи идут. Окна — как у программ Windows (GameWindow), система «app»: размер
-    // окну задаёт стол, русские буквы — текстом (text-input-v3). CLAUDE в меню N: окна нет — запустить (запущен без
-    // окна — второй запуск просит его показать окно и выходит); окно на виду и в фокусе — свернуть; иначе — показать.
-    // Место окна и «развёрнуто» — в ~/.config/naomi/desktop/claude.conf.
+    // ---------- Kimi (docs/KIMI.md) ----------
+    // Kimi (kimi.com) — программой стола: веб-программа Naomi Web своим окном (naomi-web --app --name Kimi, свой
+    // профиль ~/.local/share/naomi/webapp/Kimi), запуск — ~/.local/bin/naomi-kimi (tools/np1/naomi-kimi). Как Claude у
+    // автора (docs/CLAUDE.md): программа стола, которую ядро не морозит — стол не смотрят, а ответ Kimi дописывается.
+    // Окно — как у программ Windows (GameWindow), система «app»: размер окну задаёт стол. KIMI в меню N: окна нет —
+    // запустить; окно на виду и в фокусе — свернуть (страница на паузе, как у игр); иначе — показать. Место окна и
+    // «развёрнуто» — в ~/.config/naomi/desktop/kimi.conf.
     Settings {
-        id: claudeSettings
-        location: StandardPaths.writableLocation(StandardPaths.ConfigLocation) + "/naomi/desktop/claude.conf"
-        category: "claude"
+        id: kimiSettings
+        location: StandardPaths.writableLocation(StandardPaths.ConfigLocation) + "/naomi/desktop/kimi.conf"
+        category: "kimi"
         property bool maximized: false
         property rect window: Qt.rect(0, 0, 0, 0)
     }
-    readonly property string claudeProgram: String(StandardPaths.writableLocation(StandardPaths.HomeLocation))
-                                            .replace("file://", "") + "/naomi/opt/claude-desktop/naomi-claude"
-    property real claudePid: -1
-    property var claudeWindows: []
-    readonly property real claudeOpen: {   // черта под CLAUDE: 1 — окно на виду, 0,5 — свёрнуто или запускается
+    readonly property string kimiProgram: String(StandardPaths.writableLocation(StandardPaths.HomeLocation))
+                                          .replace("file://", "") + "/.local/bin/naomi-kimi"
+    property real kimiPid: -1
+    property var kimiWindows: []
+    readonly property real kimiOpen: {   // черта под KIMI: 1 — окно на виду, 0,5 — свёрнуто или запускается
         windowsTick
-        return claudeWindows.some(w => !w.minimized) ? 1 : claudeWindows.length || claudePid >= 0 ? 0.5 : 0
+        return kimiWindows.some(w => !w.minimized) ? 1 : kimiWindows.length || kimiPid >= 0 ? 0.5 : 0
     }
-    readonly property var claudePanel: {
+    readonly property var kimiPanel: {
         windowsTick
-        return claudeWindows.map((w, i) => ({ pkg: "claude:" + i, name: w.title || "Claude", open: w.minimized ? 0.5 : 1 }))
+        return kimiWindows.map((w, i) => ({ pkg: "kimi:" + i, name: w.title || "Kimi", open: w.minimized ? 0.5 : 1 }))
     }
-    function activateClaude() {
-        const w = claudeWindows[0]
+    function activateKimi() {
+        const w = kimiWindows[0]
         if (!w) {
-            const pid = naomiApps.run("claude", claudeProgram, naomiDesk.scale, [], false)
-            if (claudePid < 0)
-                claudePid = pid
+            const pid = naomiApps.run("kimi", kimiProgram, naomiDesk.scale, [], false)
+            if (kimiPid < 0)
+                kimiPid = pid
             return
         }
-        toggleClaude(0)
+        toggleKimi(0)
     }
-    function toggleClaude(index) {
-        const w = claudeWindows[index]
+    function toggleKimi(index) {
+        const w = kimiWindows[index]
         if (!w)
             return
         if (!w.minimized && w.active) {
@@ -1048,22 +1049,21 @@ Item {
         raise(w)
         w.takeFocus()
     }
-    function claudeBox(n) {   // по центру, не шире 1400 и не выше 940; следующие окна — со сдвигом
-        const r = claudeSettings.window, aw = windows.width, ah = windows.height
+    function kimiBox(n) {   // по центру, не шире 1400 и не выше 940; следующие окна — со сдвигом
+        const r = kimiSettings.window, aw = windows.width, ah = windows.height
         if (n === 0 && r.width >= 320 && r.height >= 280 && r.x + r.width > 40 && r.x < aw - 40 && r.y >= 0 && r.y < ah - 40)
             return Qt.rect(r.x, r.y, Math.min(r.width, aw), Math.min(r.height, ah))
         const w = Math.min(aw - 64, 1400), h = Math.min(ah - 64, 940)
         return Qt.rect(Math.round((aw - w) / 2) + n * 28, Math.round((ah - h) / 2) + n * 28, w, h)
     }
-    function claudeArrived(toplevel, xdgSurface) {
-        const n = claudeWindows.length
+    function kimiArrived(toplevel, xdgSurface) {
+        const n = kimiWindows.length
         const w = gameWindowComponent.createObject(windows, {
-            area: windows, toplevel: toplevel, xdgSurface: xdgSurface, system: "app", label: "", glyph: "claude",
-            title: Qt.binding(() => toplevel.title), box: claudeBox(n), maximized: n === 0 && claudeSettings.maximized,
-            alwaysMaximized: true })   // без своей тени и углов Chromium — процессору легче (GameWindow)
+            area: windows, toplevel: toplevel, xdgSurface: xdgSurface, system: "app", label: "", glyph: "kimi",
+            title: Qt.binding(() => toplevel.title), box: kimiBox(n), maximized: n === 0 && kimiSettings.maximized })
         w.activated.connect(() => raise(w))
         w.closed.connect(() => {
-            desk.claudeWindows = desk.claudeWindows.filter(o => o !== w)
+            desk.kimiWindows = desk.kimiWindows.filter(o => o !== w)
             w.destroy()
             ++windowsTick
             const rest = windows.children.filter(o => o !== w && !o.minimized && !o.closing && !o.parked)
@@ -1078,13 +1078,14 @@ Item {
         })
         w.closeClicked.connect(() => toplevel.sendClose())
         w.saveRequested.connect(() => {
-            if (desk.claudeWindows[0] !== w)
+            if (desk.kimiWindows[0] !== w)
                 return
-            claudeSettings.window = w.box
-            claudeSettings.maximized = w.maximized
+            kimiSettings.window = w.box
+            kimiSettings.maximized = w.maximized
         })
         w.minimizedChanged.connect(() => {
             ++windowsTick
+            naomiApps.pause(desk.kimiPid, w.minimized)   // свёрнули — страница на паузе (App.qml), как у игр
             if (w.minimized && w.active) {
                 w.active = false
                 const rest = windows.children.filter(o => o !== w && !o.minimized && !o.closing && !o.parked)
@@ -1092,7 +1093,7 @@ Item {
                     raise(rest.reduce((a, b) => a.z > b.z ? a : b))
             }
         })
-        claudeWindows = claudeWindows.concat([w])
+        kimiWindows = kimiWindows.concat([w])
         ++windowsTick
         raise(w)
         w.takeFocus()
@@ -1112,8 +1113,8 @@ Item {
         const a = app !== undefined ? app : naomiApps.deskApp(pid)
         if (a === "game" || a === "win")
             return gameNow ? gameNow.name : w && w.title ? w.title : "Windows"
-        if (a === "claude")
-            return "Claude"
+        if (a === "kimi")
+            return "Kimi"
         if (a === "web")
             return "Naomi Web"
         return w && w.title ? w.title : w && w.toplevel && w.toplevel.appId ? w.toplevel.appId : "pid " + pid
@@ -1138,7 +1139,7 @@ Item {
             add({ key: "android:" + a.pkg, pkg: a.pkg, name: a.name })
         if (termWindow && !termWindow.closing && naomiTerm.running)
             add({ key: "term", term: true, name: "Терминал" })
-        for (const [pid, app] of [[webPid, "web"], [claudePid, "claude"], [gamePid, "game"]])
+        for (const [pid, app] of [[webPid, "web"], [kimiPid, "kimi"], [gamePid, "game"]])
             if (pid > 0)
                 add({ key: "pid:" + pid, pid: pid, name: forceName(pid, null, gamePid === pid && gameIsWin ? "win" : app) })
         return out
@@ -1245,11 +1246,12 @@ Item {
     }
     function androidName(pkg) {
         const a = naomiAndroid.apps.find(o => o.pkg === pkg)
-        return a ? a.name : pkg === "com.android.vending" ? "Google Play"
+        return a ? a.name : pkg === "com.aurora.store" ? "Aurora Store"
+                          : pkg === "com.android.vending" ? "Google Play"
                           : pkg === "com.android.settings" ? "Настройки Android" : pkg
     }
-    // строка «03 ANDROID», «Настройки» Android, Google Play: окна есть — показать (свёрнутые тоже), последнее сверху;
-    // нет — открыть (Android выключен — naomiAndroid включит его сам)
+    // строка «03 ANDROID», «Настройки» Android, магазин (Aurora Store): окна есть — показать (свёрнутые тоже),
+    // последнее сверху; нет — открыть (Android выключен — naomiAndroid включит его сам)
     function activateAndroid(pkg) {
         bar.menuOpen = false
         const ws = windows.children.filter(w => w.android && !w.closing && w.shown && w.pkg === pkg)
@@ -2076,10 +2078,10 @@ Item {
             bar.menuOpen = false
             desk.activateTerm()
         }
-        claudeOpen: desk.claudeOpen
-        onClaudeClicked: {
+        kimiOpen: desk.kimiOpen
+        onKimiClicked: {
             bar.menuOpen = false
-            desk.activateClaude()
+            desk.activateKimi()
         }
         onSystemAction: (action) => {
             bar.menuOpen = false
@@ -2100,8 +2102,8 @@ Item {
         scale: 0.96 + 0.04 * desk.chromeIn
         transformOrigin: Item.Top
         filesOpen: desk.filesOpen
-        // игра, окна программ Windows и Claude — там же, перед приложениями Android
-        androidApps: desk.gamePanel.concat(desk.winPanel, desk.claudePanel, desk.androidPanel)
+        // игра, окна программ Windows и Kimi — там же, перед приложениями Android
+        androidApps: desk.gamePanel.concat(desk.winPanel, desk.kimiPanel, desk.androidPanel)
         onAndroidClicked: (pkg) => {
             menuOpen = false
             desk.soundOpen = false
@@ -2111,8 +2113,8 @@ Item {
                 desk.toggleGame()
             else if (pkg.startsWith("win:"))
                 desk.toggleWin(parseInt(pkg.substring(4)))
-            else if (pkg.startsWith("claude:"))
-                desk.toggleClaude(parseInt(pkg.substring(7)))
+            else if (pkg.startsWith("kimi:"))
+                desk.toggleKimi(parseInt(pkg.substring(5)))
             else
                 desk.toggleAndroid(pkg)
         }
