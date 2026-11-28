@@ -19,6 +19,9 @@ Item {
     id: root
 
     property string app: ""                 // открытая программа; "" — главный экран
+    // плотность точек дизайна: eglfs — от драйвера (naomiDensity, 2,75), вложенное окно NP1 — ставит Main.qml
+    // (окно растянуто оболочкой на весь экран, тут те же 393×851 точки, docs/DISPLAY.md)
+    property real density: naomiDensity
     property string settingsSection: ""     // раздел «Настроек» ("wifi", "bluetooth"), пока их страница ещё создаётся
     // Программа над главным — Naomi.Ui Axis (переходы Попка Студио для 7″, docs/SHELL.md «Переходы»):
     // 0 — главный, 1 — программа. Открыть — без направления (fade through, как экран поверх циферблата с
@@ -125,14 +128,14 @@ Item {
     // пикселя, встаёт на 138); у программ под вырезом — 0
     function appTop(name) {
         return underCutout.includes(name) || name.startsWith("screen:") ? 0
-             : Math.round(Theme.statusBarHeight * naomiDensity) / naomiDensity
+             : Math.round(Theme.statusBarHeight * root.density) / root.density
     }
 
     // Размер окна программы — в целых пикселях панели (у программы QT_SCALE_FACTOR = плотность,
     // docs/SHELL.md, «Окна программ»): всё ниже appTop, кроме клавиатуры. Окно оболочки в
     // точках округлено вверх (393 × 851 = 1080,75 × 2340,25 пикселя), поэтому экран — floor.
     function windowSize(name) {
-        const d = naomiDensity
+        const d = root.density
         return Qt.size(Math.floor(width * d),
                        Math.floor(height * d) - Math.round(appTop(name) * d) - (keyboardUp ? Math.round(keyboard.height * d) : 0))
     }
@@ -399,7 +402,7 @@ Item {
             y: root.appTop(root.app)
             width: surface ? surface.destinationSize.width : 0
             height: surface ? surface.destinationSize.height : 0
-            scale: 1 / naomiDensity
+            scale: 1 / root.density
             transformOrigin: Item.TopLeft
             onSurfaceDestroyed: root.removeWindow(root.app)
             onVisibleChanged: if (visible) root.setAppActive(true)
