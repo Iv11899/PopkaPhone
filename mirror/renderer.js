@@ -218,9 +218,13 @@ function cableUp() {
 // заголовке окна, и значком на панели стола.
 const TOKEN = crypto.randomBytes(8);     // билет сеанса: у окна свой
 const ONLY_WIFI = process.env.NAOMI_MIRROR_VIA === 'wifi';   // только по Wi-Fi (кабель тоже подключён)
-const paths = new Map();                 // 'кабель' | 'wi-fi' → подключение (процесс ssh)
+// «Wi-Fi» — два пути: через Tailscale (работает из любой сети) и напрямую по домашней, её адресу от роутера
+// (private/device.json, lan_ip): короче и не зависит от Tailscale на Mac, который бывает отломан другим VPN'ом.
+// Дома выбирается домашняя, вне дома (она молчит) — Tailscale.
+const paths = new Map();                 // 'кабель' | 'wi-fi' | 'дом.сеть' → подключение (процесс ssh)
 let active = null;                       // путь видео и ввода
-const retryAt = { 'кабель': 0, 'wi-fi': 0 };
+const retryAt = { 'кабель': 0, 'wi-fi': 0, 'дом.сеть': 0 };
+let lanDeadTil = 0;                  // домашняя сеть молчала (Mac не дома): не долбимся в неё, пока ходит Tailscale
 const lastErr = {};                // путь → последняя строка stderr ssh: если связи нет долго, показываем её в статусе
 let probing = false;
 let off = false;                         // телефон сказал: трансляция выключена (Switch 0) — ждём на одном тихом пути
@@ -253,7 +257,7 @@ function setTrayOn(on) {
     splash(true, 250, 180);
   } else {
     status('');
-    retryAt['кабель'] = retryAt['wi-fi'] = 0;
+    retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
     keepRoute();
   }
   traySend();
@@ -263,7 +267,7 @@ ipcRenderer.on('reconnect', () => {
   paths.forEach((p) => { p.dropped = true; p.kill(); });
   paths.clear();
   active = null;
-  retryAt['кабель'] = retryAt['wi-fi'] = 0;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
   keepRoute();
 });
 
@@ -271,12 +275,16 @@ function wifiHost() {
   try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'private', 'device.json'), 'utf8')).wifi_ip; } catch { return null; }
 }
 
+function lanHost() {   // адрес телефона в домашней сети (выдал роутер)
+  try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'private', 'device.json'), 'utf8')).lan_ip; } catch { return null; }
+}
+
 function cableLink() {   // у Mac есть адрес сети кабеля: кабель вставлен, телефон раздал адрес
   return Object.values(os.networkInterfaces()).flat().some((a) => a && a.family === 'IPv4' && a.address.startsWith('10.77.0.'));
 }
 
 function open(way, use) {
-  const host = way === 'кабель' ? CABLE : wifiHost();
+  const host = way === 'кабель' ? CABLE : way === 'wi-fi' ? wifiHost() : lanHost();
   if (!host) return;
   const quiet = off;   // тихий путь: SSH проверяет связь раз в 30 с, а не раз в 2 с — Wi-Fi телефона не будится зря
   const me = spawn('ssh', [
@@ -303,6 +311,7 @@ function open(way, use) {
   me.on('exit', () => {
     if (paths.get(way) === me) paths.delete(way);
     if (!me.dropped) retryAt[way] = Date.now() + 1500;   // закрыли сами (Switch) — заново сразу
+    if (way === 'дом.сеть' && !me.ready && !me.dropped) lanDeadTil = Date.now() + 20000;   // не дома: дальше — Tailscale
     if (active === me) {
       active = null;
       showVia();
@@ -375,7 +384,7 @@ function setOff(on) {
   paths.forEach((p) => { p.dropped = true; p.kill(); });
   paths.clear();
   active = null;
-  retryAt['кабель'] = retryAt['wi-fi'] = 0;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
   showVia();
   status('');
   if (on) {
@@ -441,8 +450,8 @@ async function keepRoute() {
     lostSince = 0;
     paths.forEach((p) => { if (now - Math.max(p.lastData, p.opened) > PARKED_SILENT_MS) p.kill(); });
     if (paths.size || probing) return;
-    const way = link ? 'кабель' : 'wi-fi';
-    if (now >= retryAt[way] && (way === 'кабель' || wifiHost())) open(way, false);
+    const way = link ? 'кабель' : lanHost() && now >= lanDeadTil ? 'дом.сеть' : 'wi-fi';
+    if (now >= retryAt[way] && (way === 'кабель' || (way === 'дом.сеть' ? lanHost() : wifiHost()))) open(way, false);
     return;
   }
   const alive = (p) => p && p.ready && now - p.lastData < (p.way === 'кабель' ? 300 : 600);
@@ -452,7 +461,7 @@ async function keepRoute() {
   else if (!lostSince) lostSince = now;
   else if (now - lostSince > 1500 && !wallOn) splash(true, 500, 180);
   if (!paths.size) {
-    const err = lastErr[link ? 'кабель' : 'wi-fi'] || lastErr['wi-fi'] || lastErr['кабель'];
+    const err = lastErr[link ? 'кабель' : 'дом.сеть'] || lastErr['дом.сеть'] || lastErr['wi-fi'] || lastErr['кабель'];
     status(err && lostSince && now - lostSince > 4000 ? `ssh: ${err.slice(0, 120)}`
       : shown ? 'нет связи — переподключаюсь' : 'подключаюсь…');
     if (probing) return;
@@ -463,6 +472,10 @@ async function keepRoute() {
       if (paths.size) return;
       if (ok) return open('кабель', true);
       retryAt['кабель'] = Date.now() + 1500;
+    }
+    if (!paths.size && lanHost() && now >= lanDeadTil && now >= retryAt['дом.сеть']) {
+      open('дом.сеть', true);   // сначала домашняя сеть: без Tailscale, который на Mac бывает отломан VPN'ом
+      return;
     }
     if (!paths.size && now >= retryAt['wi-fi']) {
       if (wifiHost()) open('wi-fi', true);
@@ -479,16 +492,21 @@ async function keepRoute() {
       if (ok && cableLink() && !paths.has('кабель')) open('кабель', false);
       else retryAt['кабель'] = Date.now() + 1500;
     }
-    if (!ONLY_WIFI && !paths.has('wi-fi') && now >= retryAt['wi-fi'] && wifiHost()) open('wi-fi', false);
+    if (!ONLY_WIFI && !paths.has('wi-fi') && !paths.has('дом.сеть') && now >= retryAt['wi-fi'] && wifiHost()) open('wi-fi', false);
+    // связь держится на Tailscale, а Mac, может, уже дома — домашняя сеть лучше: запасной путь по ней, станет основным
+    if (!ONLY_WIFI && active.way === 'wi-fi' && lanHost() && !paths.has('дом.сеть') && now >= lanDeadTil && now >= retryAt['дом.сеть'])
+      open('дом.сеть', false);
   }
-  // видео — по кабелю, когда он живой; иначе — по живому
-  const c = paths.get('кабель'), w = paths.get('wi-fi');
-  const best = alive(c) ? c : alive(w) ? w : null;
-  if (best && best !== active && (best === c || !alive(active))) use(best);
+  // видео — по кабелю, когда он живой; затем — по домашней сети; иначе — по живому
+  const c = paths.get('кабель'), w = paths.get('wi-fi'), l = paths.get('дом.сеть');
+  const best = alive(c) ? c : alive(l) ? l : alive(w) ? w : null;
+  if (best && best !== active && (best === c || best === l || !alive(active))) use(best);
   else if (!active) {
-    const any = [c, w].find((p) => p && p.ready);
+    const any = [c, l, w].find((p) => p && p.ready);
     if (any) use(any);
   }
+  // видео пошло по домашней сети — Tailscale-путь закрыть: два потока по одному радио — лишние рывки
+  if (l && alive(l) && w) { w.dropped = true; paths.delete('wi-fi'); w.kill(); }
 }
 setInterval(keepRoute, 100);
 setInterval(() => paths.forEach((p) => { if (!p.quiet) pingOn(p); }), 100);
@@ -499,7 +517,7 @@ setInterval(() => paths.forEach((p) => { if (p.quiet) pingOn(p); }), PARKED_PING
 let awdl = false;
 function checkAwdl() {
   awdl = false;
-  if (os.platform() !== 'darwin' || via !== 'wi-fi') return;
+  if (os.platform() !== 'darwin' || (via !== 'wi-fi' && via !== 'дом.сеть')) return;
   execFile('/sbin/ifconfig', ['awdl0'], (err, out) => { awdl = !err && /status: active/.test(out); });
 }
 
