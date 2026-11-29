@@ -13,6 +13,8 @@
 //    — заставка без дока: обои стола и часы, как у приставки, один тихий путь (пинг раз в 30 с), ввод не идёт; щелчок
 //    или клавиша — «стол сюда» (Wake). Вывели (Switch 1) — подключиться заново сразу, заставка тает в картинку;
 //    мышь другого экрана (приставки) видна стрелкой (CursorAt).
+//  • тумблер менюбара (main.js, «Подключено»): выключен — ни одного пути к телефону; включён — связь как всегда
+//    и стол просится сюда сам (авто-Wake, щелчок по заставке не нужен).
 // Протокол — shell/stream/stream_protocol.h.
 const { execFile, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
@@ -63,6 +65,7 @@ function setMode(m) {
   mode = m;
   try { localStorage.setItem('mode', m); } catch {}
   send(T.MODE, Buffer.from([m === 'desktop' ? 1 : 0]));
+  traySend();
 }
 ipcRenderer.on('mode', (_e, m) => setMode(m));
 
@@ -218,6 +221,48 @@ const retryAt = { 'кабель': 0, 'wi-fi': 0 };
 let probing = false;
 let off = false;                         // телефон сказал: трансляция выключена (Switch 0) — ждём на одном тихом пути
 
+// тумблер менюбара (main.js): «Подключено». Выключен — ни одного пути к телефону (он не тратит батарею на сеанс
+// и кодер), окно — заставка с часами. Включён (умолчание) — связь как всегда, и стол просим сюда сами (авто-Wake:
+// как щелчок по заставке, только без щелчка). Помнится между запусками.
+let trayOn = (() => { try { return localStorage.getItem('naomi.trayOn') !== '0'; } catch { return true; } })();
+let showInfo = null;                     // последний Show телефона: {live: [id экранов со столом], main, desk}
+
+function traySend() {
+  ipcRenderer.send('tray-state', {
+    on: trayOn, via, mode, off,
+    liveMac: !!(showInfo && Array.isArray(showInfo.live) && showInfo.live.includes(SCREEN_ID)),
+    desk: showInfo ? (showInfo.desk ? 1 : 0) : null,
+  });
+}
+
+function setTrayOn(on) {
+  if (trayOn === on) return;
+  trayOn = on;
+  try { localStorage.setItem('naomi.trayOn', on ? '1' : '0'); } catch {}
+  if (!on) {
+    paths.forEach((p) => { p.dropped = true; p.kill(); });
+    paths.clear();
+    active = null;
+    lostSince = 0;
+    showVia();
+    status('выключено — включить: значок в менюбаре');
+    splash(true, 250, 180);
+  } else {
+    status('');
+    retryAt['кабель'] = retryAt['wi-fi'] = 0;
+    keepRoute();
+  }
+  traySend();
+}
+ipcRenderer.on('desk', (_e, on) => setTrayOn(!!on));
+ipcRenderer.on('reconnect', () => {
+  paths.forEach((p) => { p.dropped = true; p.kill(); });
+  paths.clear();
+  active = null;
+  retryAt['кабель'] = retryAt['wi-fi'] = 0;
+  keepRoute();
+});
+
 function wifiHost() {
   try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'private', 'device.json'), 'utf8')).wifi_ip; } catch { return null; }
 }
@@ -309,6 +354,7 @@ function showVia() {
   shownVia = via;
   ipcRenderer.send('via', via);
   checkAwdl();
+  traySend();
 }
 
 // Стол на это окно не выведен (или выключен) либо выведен (Switch): все пути закрыть — откроются заново, тихим или
@@ -328,6 +374,7 @@ function setOff(on) {
     entering = false;
     splash(true, wallOn ? 0 : 250, clockOn ? 0 : 180);
   }
+  traySend();
 }
 
 // «Стол сюда» (Wake): щелчок или клавиша на заставке — по тихому пути; что это значит (включить, перенести, добавить),
@@ -344,8 +391,36 @@ function wake() {
   return true;
 }
 
+// Авто-Wake (тумблер менюбара «Подключено»): щелчок по заставке не нужен — стол просим сами. Заставка (Switch 0,
+// стол выключен или выведен не сюда) — Wake по тихому пути раз в 5 с, пока телефон не включит; сеанс идёт, но среди
+// показывающих нашего экрана нет (Show) — Wake в сеанс, не чаще раза в 10 с. Выключили тумблер — не будим вовсе.
+let autoWakeAt = 0;
+setInterval(() => {
+  if (!trayOn) return;
+  const p = [...paths.values()].find((x) => x.ready);
+  if (!p) return;
+  if (off) {
+    if (Date.now() - wakeAt > 5000) wake();
+    return;
+  }
+  if (showInfo && showInfo.desk && !(Array.isArray(showInfo.live) && showInfo.live.includes(SCREEN_ID))
+      && Date.now() - autoWakeAt > 10000) {
+    autoWakeAt = Date.now();
+    sendOn(p, T.WAKE, Buffer.from(SCREEN_ID));
+  }
+}, 2000);
+
 async function keepRoute() {
   const now = Date.now();
+  if (!trayOn) {   // тумблер менюбара выключен: ни одного пути, телефон свободен
+    if (paths.size) {
+      paths.forEach((p) => { p.dropped = true; p.kill(); });
+      paths.clear();
+      active = null;
+      showVia();
+    }
+    return;
+  }
   const link = !ONLY_WIFI && cableLink();
   const cable = paths.get('кабель'), wifi = paths.get('wi-fi');
   if (cable && !link) {   // кабель вынут — путь мёртв, ждать SSH (≈ 6 с) незачем
@@ -470,6 +545,9 @@ function handle(me, type, body) {
   } else if (type === T.ROUTE) {
     me.route = body[0];
     if (me === active) showVia();
+  } else if (type === T.SHOW) {   // какие экраны показывают стол (всем путям, и тихим) — статус менюбара, авто-Wake
+    try { showInfo = JSON.parse(body.toString()); } catch {}
+    traySend();
   } else if (type === T.CURSOR) {
     canvas.style.cursor = desktop() ? CURSOR_CSS[body[0]] || 'default' : 'default';
   } else if (type === T.CURSORAT) {   // мышь стола ведёт другой экран (приставка): стрелка там, где она
@@ -951,3 +1029,5 @@ window.addEventListener('keyup', (e) => onKey(e, false));
 
 if (process.env.NAOMI_MIRROR_HUD) document.body.classList.add('hud');
 keepRoute();
+if (!trayOn) status('выключено — включить: значок в менюбаре');
+traySend();   // менюбар узнает начальное состояние (тумблер мог остаться выключенным)
