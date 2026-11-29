@@ -451,3 +451,298 @@ setInterval(() => {
     sendOn(p, T.WAKE, Buffer.from(SCREEN_ID));
   }
 }, 2000);
+
+async function keepRoute() {
+  const now = Date.now();
+  if (!trayOn) {   // тумблер менюбара выключен: ни одного пути, телефон свободен
+    if (paths.size) {
+      paths.forEach((p) => { p.dropped = true; p.kill(); });
+      paths.clear();
+      active = null;
+      showVia();
+    }
+    return;
+  }
+  const link = !ONLY_WIFI && cableLink();
+  const cable = paths.get('кабель'), wifi = paths.get('wi-fi');
+  if (cable && !link) {   // кабель вынут — путь мёртв, ждать SSH (≈ 6 с) незачем
+    paths.delete('кабель');
+    cable.kill();
+    if (active === cable) active = null;
+  }
+  if (off) {   // один тихий путь — по кабелю, если он есть, иначе по Wi-Fi; молчит дольше 95 с — мёртв
+    lostSince = 0;
+    paths.forEach((p) => { if (now - Math.max(p.lastData, p.opened) > PARKED_SILENT_MS) p.kill(); });
+    if (paths.size || probing) return;
+    const way = link ? 'кабель' : lanKnown() && now >= lanDeadTil ? 'дом.сеть' : 'wi-fi';
+    if (now >= retryAt[way] && (way === 'кабель' || (way === 'дом.сеть' ? lanKnown() : wifiHost()))) {
+      if (way !== 'дом.сеть') open(way, false);
+      else {
+        retryAt['дом.сеть'] = now + 1500;
+        lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', false, ip); });
+      }
+    }
+    return;
+  }
+  const alive = (p) => p && p.ready && now - p.lastData < (p.way === 'кабель' ? 300 : 600);
+  // нет ни одного пути — первый, сразу с видео: по кабелю, если он есть и телефон по нему отвечает
+  // телефон пропал (ни один путь не говорит 1,5 с) — обои и часы поверх застывшего стола, как у приставки
+  if ([...paths.values()].some((p) => p.ready && now - p.lastData < 1500)) lostSince = 0;
+  else if (!lostSince) lostSince = now;
+  else if (now - lostSince > 1500 && !wallOn) splash(true, 500, 180);
+  if (!paths.size) {
+    const err = lastErr[link ? 'кабель' : 'дом.сеть'] || lastErr['дом.сеть'] || lastErr['wi-fi'] || lastErr['кабель'];
+    const ehost = lastHost[link ? 'кабель' : 'дом.сеть'] || lastHost['дом.сеть'] || lastHost['wi-fi'] || lastHost['кабель'];
+    status(err && lostSince && now - lostSince > 4000 ? `ssh ${ehost ? `${ehost}: ` : ''}${err.slice(0, 105)}`
+      : shown ? 'нет связи — переподключаюсь' : 'подключаюсь…');
+    if (probing) return;
+    if (link && now >= retryAt['кабель']) {
+      probing = true;
+      const ok = await cableUp();
+      probing = false;
+      if (paths.size) return;
+      if (ok) return open('кабель', true);
+      retryAt['кабель'] = Date.now() + 1500;
+    }
+    if (!paths.size && lanKnown() && now >= lanDeadTil && now >= retryAt['дом.сеть']) {
+      retryAt['дом.сеть'] = now + 1500;
+      // сначала домашняя сеть (свежий адрес по mDNS): без Tailscale, который на Mac бывает отломан VPN'ом
+      lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', true, ip); });
+      return;
+    }
+    if (!paths.size && now >= retryAt['wi-fi']) {
+      if (wifiHost()) open('wi-fi', true);
+      else status('телефона не видно');
+    }
+    return;
+  }
+  // запасные — когда первый заговорил (сеанс начат)
+  if (active && active.ready) {
+    if (link && !paths.has('кабель') && now >= retryAt['кабель'] && !probing) {
+      probing = true;
+      const ok = await cableUp();
+      probing = false;
+      if (ok && cableLink() && !paths.has('кабель')) open('кабель', false);
+      else retryAt['кабель'] = Date.now() + 1500;
+    }
+    if (!ONLY_WIFI && !paths.has('wi-fi') && !paths.has('дом.сеть') && now >= retryAt['wi-fi'] && wifiHost()) open('wi-fi', false);
+    // связь держится на Tailscale, а Mac, может, уже дома — домашняя сеть лучше: запасной путь по ней, станет основным
+    if (!ONLY_WIFI && active.way === 'wi-fi' && lanKnown() && !paths.has('дом.сеть') && now >= lanDeadTil && now >= retryAt['дом.сеть']) {
+      retryAt['дом.сеть'] = now + 1500;
+      lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', false, ip); });
+    }
+  }
+  // видео — по кабелю, когда он живой; затем — по домашней сети; иначе — по живому
+  const c = paths.get('кабель'), w = paths.get('wi-fi'), l = paths.get('дом.сеть');
+  const best = alive(c) ? c : alive(l) ? l : alive(w) ? w : null;
+  if (best && best !== active && (best === c || best === l || !alive(active))) use(best);
+  else if (!active) {
+    const any = [c, l, w].find((p) => p && p.ready);
+    if (any) use(any);
+  }
+  // видео пошло по домашней сети — Tailscale-путь закрыть: два потока по одному радио — лишние рывки
+  if (l && alive(l) && w) { w.dropped = true; paths.delete('wi-fi'); w.kill(); }
+}
+setInterval(keepRoute, 100);
+setInterval(() => paths.forEach((p) => { if (!p.quiet) pingOn(p); }), 100);
+setInterval(() => paths.forEach((p) => { if (p.quiet) pingOn(p); }), PARKED_PING_MS);
+
+// AWDL Mac (AirDrop, Handoff, AirPlay, Universal Control) раз в 0,52 с уводит Wi-Fi Mac с канала на ~90 мс —
+// по Wi-Fi это провалы связи (docs/STREAM.md, «Плавность по Wi-Fi»); в цифрах (⌘I) — подсказка
+let awdl = false;
+function checkAwdl() {
+  awdl = false;
+  if (os.platform() !== 'darwin' || (via !== 'wi-fi' && via !== 'дом.сеть')) return;
+  execFile('/sbin/ifconfig', ['awdl0'], (err, out) => { awdl = !err && /status: active/.test(out); });
+}
+
+function sendOn(proc, type, body = Buffer.alloc(0)) {
+  if (!proc || !proc.stdin.writable) return;
+  const head = Buffer.alloc(5);
+  head.writeUInt32LE(1 + body.length, 0);
+  head.writeUInt8(type, 4);
+  proc.stdin.write(Buffer.concat([head, body]));
+}
+
+// ввод — по всем путям, что сказали хоть слово, с номером: телефон выполнит один раз, по какому бы ни пришёл
+let inputSeq = 0;
+function send(type, body = Buffer.alloc(0)) {
+  if (off) return;   // трансляция выключена: телефон ввода не ждёт
+  const inner = Buffer.alloc(5 + body.length);
+  inner.writeUInt32LE(++inputSeq, 0);
+  inner[4] = type;
+  body.copy(inner, 5);
+  paths.forEach((p) => { if (p.ready || p === active) sendOn(p, T.INPUT, inner); });
+}
+
+function pingOn(proc) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(nowUs()));
+  sendOn(proc, T.PING, b);
+}
+
+function onData(me, chunk) {
+  me.inbuf = me.inbuf.length ? Buffer.concat([me.inbuf, chunk]) : chunk;
+  let at = 0;
+  while (me.inbuf.length - at >= 5) {
+    const len = me.inbuf.readUInt32LE(at);
+    if (me.inbuf.length - at - 4 < len) break;
+    handle(me, me.inbuf[at + 4], me.inbuf.subarray(at + 5, at + 4 + len));
+    at += 4 + len;
+  }
+  me.inbuf = me.inbuf.subarray(at);
+}
+
+let fitted = null;
+function handle(me, type, body) {
+  if (type === T.PONG) {
+    const mac = Number(body.readBigUInt64LE(0)), phone = Number(body.readBigUInt64LE(8)), back = nowUs();
+    me.rtt = back - mac;
+    if (me !== active) return;
+    pongs.push({ rtt: back - mac, offset: phone - (mac + back) / 2 });
+    pongs = pongs.slice(-20);
+    const best = pongs.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+    offsetUs = best.offset;
+    stats.rtt = best.rtt;
+  } else if (type === T.SWITCH) {
+    setOff(body[0] === 0);
+  } else if (type === T.ROUTE) {
+    me.route = body[0];
+    if (me === active) showVia();
+  } else if (type === T.SHOW) {   // какие экраны показывают стол (всем путям, и тихим) — статус менюбара, авто-Wake
+    try { showInfo = JSON.parse(body.toString()); } catch {}
+    traySend();
+  } else if (type === T.CURSOR) {
+    canvas.style.cursor = desktop() ? CURSOR_CSS[body[0]] || 'default' : 'default';
+  } else if (type === T.CURSORAT) {   // мышь стола ведёт другой экран (приставка): стрелка там, где она
+    const r = frameRect();
+    guestEl.style.display = body[0] && !wallOn ? 'block' : 'none';
+    guestEl.style.transform = `translate(${r.left + body.readFloatLE(1) * r.width - 3}px, ${r.top + body.readFloatLE(5) * r.height - 2}px)`;
+  } else if (type === T.LAYOUT) {   // стол просит раскладку (щелчок по EN / RU на его панели) — поставить и ответить
+    setLayout(body[0] ? 1 : 0);
+  } else if (type === T.SCREEN) {   // настройки экрана стола: нам — часы заставки (есть ли, где, ширина стола)
+    try {
+      const c = JSON.parse(body.toString());
+      screenCfg = { clock: c.clock ?? 1, clockX: c.clockX ?? 275, clockY: c.clockY ?? 378, width: c.width || 1600 };
+      localStorage.setItem('screenCfg', JSON.stringify(screenCfg));
+      layoutClock();
+      setClock(clockOn, 0);
+    } catch {}
+  } else if (type === T.WALLPAPER) {   // обои стола — заставке: помнятся до следующего запуска
+    const hash = body.subarray(0, 16).toString().replace(/\0+$/, ''), jpeg = body.subarray(16);
+    if (hash !== wallHash) {
+      wallHash = hash;
+      applyWall(jpeg);
+      try {
+        if (jpeg.length) fs.writeFileSync(WALL_FILE, jpeg);
+        localStorage.setItem('wall', hash);
+      } catch {}
+      console.log(`обои заставки: ${jpeg.length ? Math.round(jpeg.length / 1024) + ' КБ' : 'нет (градиент)'}`);
+    }
+  } else if (type === T.AWAY) {   // метка кадра: стол уходит с экрана или возвращается — до её Video
+    awayMarks.set(Number(body.readBigUInt64LE(0)), body[8]);
+    if (awayMarks.size > 16) awayMarks.delete(awayMarks.keys().next().value);
+  } else if (type === T.HELLO && off) {   // ждали тихо, а телефон ведёт сеанс (включили, пока он перезапускался)
+    setOff(false);
+  } else if (type === T.HELLO) {   // новый поток (новый сеанс или сменили, что смотрим): декодер — заново
+    const h = JSON.parse(body.toString());
+    if (h.gen && hello && h.gen <= hello.gen && h.gen > hello.gen - 1000) return;   // копия по другому пути
+    hello = h;
+    // холст — нового размера с первым кадром нового потока (draw): иначе на смене формы стола он на миг пустел
+    resetDecoder();
+    status('');
+    entering = true;   // первый кадр потока — на экран: заставка (если она есть) тает, телефону — Reveal
+    // окно — под то, что смотрим, только когда это сменилось (не при переходе кабель ↔ Wi-Fi: размер — как был)
+    if ((hello.mode || 'phone') !== fitted) {
+      fitted = hello.mode || 'phone';
+      ipcRenderer.send('fit', fitted);
+    } else if (hello.mode === 'desktop') {
+      syncDesk(false);   // стол не той формы, что окно (телефон перезапускали) — поправить
+    }
+  } else if (type === T.VIDEO) {
+    // кадр — по всем путям: первая копия, вторая (метка захвата не новее) — мимо
+    me.videos = (me.videos || 0) + 1;
+    const capture = Number(body.readBigUInt64LE(0));
+    if (capture > lastCapture || lastCapture - capture >= 10e6) me.first = (me.first || 0) + 1;
+    // (часы телефона пошли заново — перезагрузился — метка «в прошлом» на много секунд: это не копия)
+    if (capture <= lastCapture && lastCapture - capture < 10e6) return;
+    lastCapture = capture;
+    onVideo(body);
+  }
+}
+let lastCapture = 0;
+
+// ---------- видео ----------
+
+const hex = (v) => v.toString(16).toUpperCase().padStart(2, '0');
+// строка кодека для WebCodecs — из самого SPS (профиль, ограничения, уровень)
+function codecOf(data) {
+  for (let i = 0; i + 6 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7)
+      return `avc1.${hex(data[i + 4])}${hex(data[i + 5])}${hex(data[i + 6])}`;
+  }
+  return (hello && hello.codec) || 'avc1.42E033';
+}
+
+function resetDecoder() {
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  decoder = null;
+  waitingKey = true;
+  pending.clear();
+  while (queue.length) queue.shift().frame.close();
+  lastVideo = null;
+}
+
+function configure(data) {
+  decoder = new VideoDecoder({
+    output: onFrame,
+    error: (e) => {
+      console.error('декодер:', e);
+      resetDecoder();
+      send(T.KEYFRAME);
+    },
+  });
+  decoder.configure({
+    // HEVC — Annex B без описания: Main, уровень 5.2 (кодер телефона, docs/STREAM.md); H.264 — строка из SPS
+    codec: hello && /^hvc1|^hev1/.test(hello.codec || '') ? 'hev1.1.6.L156.B0' : codecOf(data),
+    optimizeForLatency: true,
+    hardwareAcceleration: 'prefer-hardware',
+    // цвет — как пакует телефон (shell/stream/nv12_pack.cpp): BT.709, узкий диапазон; передача — sRGB
+    colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: false },
+  });
+}
+
+// NAOMI_MIRROR_DUMP=файл.h264 — принятый поток (первые копии кадров), как есть: разобрать ffmpeg (качество кадров)
+const DUMP = process.env.NAOMI_MIRROR_DUMP;
+if (DUMP) fs.writeFileSync(DUMP, Buffer.alloc(0));
+let lastVideo = null;
+function onVideo(body) {
+  if (DUMP) fs.appendFileSync(DUMP, body.subarray(17));
+  const capture = Number(body.readBigUInt64LE(0));
+  const encoded = Number(body.readBigUInt64LE(8));
+  const key = body[16] & 1;
+  const data = body.subarray(17);
+  stats.bytes += data.length;
+  if (waitingKey) {
+    if (!key) return;
+    if (!decoder) configure(data);
+    waitingKey = false;
+  }
+  const recv = nowUs();
+  // провал связи: кадр пришёл позже, чем был снят после прошлого (в движении — кадры идут подряд)
+  if (lastVideo && capture - lastVideo.capture < 50000)
+    stats.stall = Math.max(stats.stall, (recv - lastVideo.recv - (capture - lastVideo.capture)) / 1000);
+  lastVideo = { capture, recv };
+  pending.set(capture, { recv, encoded });
+  if (pending.size > 30) pending.delete(pending.keys().next().value);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: capture, data }));
+}
+
+// NAOMI_MIRROR_TRACE=файл.csv — времена каждого кадра (для замеров плавности): захват и сжатие — часы телефона,
+// приход, распаковка и показ — часы Mac (показ 0 — кадр выброшен, не показан), сдвиг часов; мкс
+const TRACE = process.env.NAOMI_MIRROR_TRACE;
+if (TRACE) fs.writeFileSync(TRACE, 'capture,encoded,recv,decoded,drawn,offset\n');
+function trace(item, drawn) {
+  if (TRACE && item.info)
+    fs.appendFileSync(TRACE, `${item.frame.timestamp},${item.info.encoded},${item.info.recv},${item.decoded},${drawn},${offsetUs}\n`);
+}
