@@ -746,3 +746,352 @@ function trace(item, drawn) {
   if (TRACE && item.info)
     fs.appendFileSync(TRACE, `${item.frame.timestamp},${item.info.encoded},${item.info.recv},${item.decoded},${drawn},${offsetUs}\n`);
 }
+
+// ---------- показ: по развёртке экрана ----------
+// Кадр рисуется в обновление экрана Mac (requestAnimationFrame), каждый — в своё. Было: рисовался, как только
+// распакован, и если два кадра пришли между обновлениями, первый не был виден вовсе (по Wi-Fi — до 27% кадров,
+// замер 13 ноября 2026). Задержки это не прибавляет: нарисованное и раньше попадало на экран только со
+// следующим обновлением. Связь замерла, а потом кадры пришли пачкой, — догоняем по кадру за обновление, но не
+// больше чем на LAG кадров: старшие выбрасываются, задержка не копится. Экран обновляется реже, чем идут кадры
+// (60 Гц при 90 к/с), — всегда самый свежий.
+const LAG = 3;
+const queue = [];          // распакованные, ждут своего обновления экрана
+let ticking = false, lastTick = 0, tickMs = 8.3;
+function onFrame(frame) {
+  const info = pending.get(frame.timestamp);
+  pending.delete(frame.timestamp);
+  queue.push({ frame, info, decoded: nowUs() });
+  const keep = tickMs > 1000 / ((hello && hello.fps) || 90) + 1 ? 1 : LAG;
+  while (queue.length > keep) {
+    const old = queue.shift();
+    trace(old, 0);
+    old.frame.close();
+    stats.skipped++;
+  }
+  if (!ticking) {
+    ticking = true;
+    requestAnimationFrame(tick);
+  }
+}
+
+function tick(t) {
+  if (lastTick && t - lastTick < 50) tickMs += (t - lastTick - tickMs) * 0.1;   // частота экрана — средним
+  lastTick = t;
+  const item = queue.shift();
+  if (item) draw(item);
+  if (queue.length || item) requestAnimationFrame(tick);
+  else { ticking = false; lastTick = 0; }
+}
+
+function draw(item) {
+  const { frame, info } = item;
+  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+    canvas.width = frame.displayWidth;
+    canvas.height = frame.displayHeight;
+  }
+  ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+  const drawn = nowUs();
+  trace(item, drawn);
+  if (info && offsetUs !== null) {
+    const captured = frame.timestamp - offsetUs;   // захват кадра — по часам Mac
+    stats.add('phone', (info.encoded - frame.timestamp) / 1000);
+    stats.add('net', (info.recv - info.encoded + offsetUs) / 1000);
+    stats.add('decode', (item.decoded - info.recv) / 1000);
+    stats.add('total', (drawn - captured) / 1000);
+  }
+  const mark = awayMarks.get(frame.timestamp);
+  awayMarks.delete(frame.timestamp);
+  frame.close();
+  stats.frames++;
+  if (!shown) {
+    shown = true;
+    status('');
+  }
+  if (entering) {
+    // Первый кадр потока на экране. Стол начинался для нас (одни обои — те же, что на заставке): обои прочь, телефону
+    // Reveal — панель и окна проявятся, а часы уйдут в тот же кадр (метка AwayBack). Стол уже шёл (смотрят другие
+    // экраны) — метки не будет: часы уходят сами
+    entering = false;
+    send(T.REVEAL);
+    if (wallOn || clockOn) {
+      setWall(false, 200);
+      clearTimeout(clockLater);
+      clockLater = setTimeout(() => setClock(false, 140), 350);
+    }
+  }
+  if (mark === 0) {            // с этого кадра панель и окна уходят — часы проявляются
+    clearTimeout(clockLater);
+    setClock(true, 180);
+  } else if (mark === 1) {     // одни обои на экране: дальше — заставка; телефону можно менять план
+    setWall(true, 200);
+    send(T.AWAYSHOWN);
+  } else if (mark === 2) {     // стол возвращается — часы уходят
+    clearTimeout(clockLater);
+    setClock(false, 140);
+    if (wallOn) setWall(false, 200);
+  }
+}
+
+// ---------- цифры (⌘I) ----------
+
+const stats = {
+  frames: 0, skipped: 0, stall: 0, bytes: 0, rtt: 0, series: {},
+  add(name, v) { (this.series[name] = this.series[name] || []).push(v); },
+};
+const median = (v) => (v && v.length ? [...v].sort((a, b) => a - b)[Math.floor(v.length / 2)] : NaN);
+const f1 = (v) => (Number.isFinite(v) ? v.toFixed(1) : '—');
+let statFrom = performance.now();
+setInterval(() => {
+  const sec = (performance.now() - statFrom) / 1000;
+  const s = stats.series;
+  const spare = [...paths.values()].find((p) => p !== active && p.ready && Date.now() - p.lastData < 600);
+  // кадров по каждому пути за секунду: пришло / из них первыми
+  const per = [...paths.values()].map((p) => `${p.way} ${p.videos || 0}/${p.first || 0}`).join(', ');
+  paths.forEach((p) => { p.videos = 0; p.first = 0; });
+  const line = `${desktop() ? 'стол' : 'телефон'} ${hello ? `${hello.width}×${hello.height}` : '…'} · ${via}`
+    + `${spare ? ` (запасной: ${spare.way}, пинг ${f1(spare.rtt / 1000)} мс)` : ''} · ${Math.round(stats.frames / sec)} к/с · `
+    + `${f1(stats.bytes * 8 / sec / 1e6)} Мбит/с\n`
+    + `телефон (кадр → сжат) ${f1(median(s.phone))} мс\n`
+    + `связь ${f1(median(s.net))} мс · провал до ${f1(stats.stall)} мс · пинг ${f1(stats.rtt / 1000)} мс\n`
+    + `распаковка ${f1(median(s.decode))} мс\n`
+    + `итого до Mac ${f1(median(s.total))} мс · не показано ${stats.skipped}\n`
+    + `кадры по путям (пришло / первыми): ${per}`
+    + (awdl ? '\nAWDL Mac включён: провалы связи ~90 мс раз в 0,5 с' : '');
+  hudEl.textContent = line;
+  if (stats.frames && document.body.classList.contains('hud')) console.log(line.replace(/\n/g, ' | '));
+  stats.frames = 0;
+  stats.skipped = 0;
+  stats.stall = 0;
+  stats.bytes = 0;
+  stats.series = {};
+  statFrom = performance.now();
+}, 1000);
+
+// ---------- ввод ----------
+
+// где на холсте сам кадр: он вписан в окно со своими пропорциями (object-fit: contain)
+function frameRect() {
+  const r = canvas.getBoundingClientRect();
+  const k = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const w = canvas.width * k, h = canvas.height * k;
+  return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
+}
+
+function norm(e) {
+  const r = frameRect();
+  return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
+}
+
+function touch(phase, x, y) {
+  const b = Buffer.alloc(10);
+  b[0] = phase;
+  b[1] = 0;
+  b.writeFloatLE(x, 2);
+  b.writeFloatLE(y, 6);
+  send(T.TOUCH, b);
+}
+
+// Рабочий стол — мышь как мышь: каждое движение (и без кнопок — наведение), кнопки (1 — левая, 2 — правая,
+// 4 — средняя). Экран телефона — мышь как палец: нажал — коснулся, повёл, отпустил.
+let buttons = 0;   // нажатые кнопки — по pointerdown / pointerup (у DOM: 0 — левая, 1 — средняя, 2 — правая)
+const bit = (button) => ({ 0: 1, 1: 4, 2: 2 })[button] || 0;
+function pointer(e) {
+  const [x, y] = norm(e);
+  const b = Buffer.alloc(9);
+  // и Shift, Ctrl (⌘), Alt — выделение с Ctrl и Shift в «Файлах»
+  b[0] = buttons | (e.shiftKey ? 16 : 0) | (e.ctrlKey || e.metaKey ? 32 : 0) | (e.altKey ? 64 : 0);
+  b.writeFloatLE(x, 1);
+  b.writeFloatLE(y, 5);
+  send(T.POINTER, b);
+}
+
+let pressed = false;
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('pointerdown', (e) => {
+  if (wake()) return;   // заставка: щелчок — «стол сюда»
+  canvas.setPointerCapture(e.pointerId);
+  if (desktop()) {
+    buttons |= bit(e.button);
+    pointer(e);
+    return;
+  }
+  if (e.button !== 0) return;
+  pressed = true;
+  touch(0, ...norm(e));
+});
+canvas.addEventListener('pointermove', (e) => {
+  guestEl.style.display = 'none';   // своя мышь в окне — чужая стрелка не нужна
+  // все точки между кадрами Chromium — скорость пальца и ход мыши точнее
+  const all = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  if (desktop()) {
+    for (const p of all.length ? all : [e]) pointer(p);
+    return;
+  }
+  if (!pressed) return;
+  for (const p of all.length ? all : [e]) touch(1, ...norm(p));
+});
+const lift = (phase) => (e) => {
+  if (desktop()) {
+    buttons &= phase === 3 ? 0 : ~bit(e.button);
+    pointer(e);
+    return;
+  }
+  if (!pressed) return;
+  pressed = false;
+  touch(phase, ...norm(e));
+};
+canvas.addEventListener('pointerup', lift(2));
+canvas.addEventListener('pointercancel', lift(3));
+
+// прокрутка: сдвиг в долях экрана, как у колеса в браузере (вниз — положительный); конец — после паузы
+let wheelEnd = null, wheelAt = [0.5, 0.5];
+function scroll(x, y, dx, dy, phase) {
+  const b = Buffer.alloc(17);
+  b.writeFloatLE(x, 0);
+  b.writeFloatLE(y, 4);
+  b.writeFloatLE(dx, 8);
+  b.writeFloatLE(dy, 12);
+  b[16] = phase;
+  send(T.SCROLL, b);
+}
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (e.ctrlKey) return;   // щипок трекпада — не прокрутка
+  const r = frameRect();
+  const k = e.deltaMode === 1 ? 16 : 1;
+  if (!wheelEnd) wheelAt = norm(e);
+  scroll(wheelAt[0], wheelAt[1], (e.deltaX * k) / r.width, (e.deltaY * k) / r.height, 1);
+  clearTimeout(wheelEnd);
+  wheelEnd = setTimeout(() => {
+    wheelEnd = null;
+    scroll(wheelAt[0], wheelAt[1], 0, 0, 2);
+  }, 90);
+}, { passive: false });
+
+// клавиши Qt (Qt::Key) и модификаторы; ⌘ на Mac — Ctrl у Qt (выделить всё, отменить)
+const QT_KEY = {
+  Tab: 0x01000001, Backspace: 0x01000003, Enter: 0x01000004, Delete: 0x01000007, Home: 0x01000010,
+  End: 0x01000011, ArrowLeft: 0x01000012, ArrowUp: 0x01000013, ArrowRight: 0x01000014, ArrowDown: 0x01000015,
+  PageUp: 0x01000016, PageDown: 0x01000017, F2: 0x01000031, F5: 0x01000034, F10: 0x01000039, ContextMenu: 0x01000055,
+};
+const KEY_V = 0x56, KEY_H = 0x48, ALT_BACKSPACE = [0x01000003, 0x08000000];
+const SHIFT = 0x02000000, CTRL = 0x04000000, ALT = 0x08000000;
+const mods = (e) => (e.shiftKey ? SHIFT : 0) | (e.ctrlKey || e.metaKey ? CTRL : 0) | (e.altKey ? ALT : 0);
+
+// Раскладка клавиатуры стола (Layout, stream_protocol.h): её держит это окно, а не macOS — стол её показывает на
+// панели (EN / RU) и просит сменить щелчком. Помним между запусками. RU — буквы с физической клавиши (e.code), как
+// приставка (key_layout.h): раскладка самого Mac значения не имеет
+let deskLayout = (() => { try { return localStorage.getItem('naomi.layout') === '1' ? 1 : 0; } catch { return 0; } })();
+function setLayout(v) {
+  deskLayout = v ? 1 : 0;
+  try { localStorage.setItem('naomi.layout', String(deskLayout)); } catch {}
+  send(T.LAYOUT, Buffer.from([deskLayout]));   // ответ столу — подпись на панели сменится
+}
+// физическая клавиша → [без Shift, с Shift] в раскладке RU (ЙЦУКЕН)
+const RU_MAP = {
+  Backquote: ['ё', 'Ё'], Digit1: ['1', '!'], Digit2: ['2', '"'], Digit3: ['3', '№'], Digit4: ['4', ';'],
+  Digit5: ['5', '%'], Digit6: ['6', ':'], Digit7: ['7', '?'], Digit8: ['8', '*'], Digit9: ['9', '('],
+  Digit0: ['0', ')'], Minus: ['-', '_'], Equal: ['=', '+'],
+  KeyQ: ['й', 'Й'], KeyW: ['ц', 'Ц'], KeyE: ['у', 'У'], KeyR: ['к', 'К'], KeyT: ['е', 'Е'], KeyY: ['н', 'Н'],
+  KeyU: ['г', 'Г'], KeyI: ['ш', 'Ш'], KeyO: ['щ', 'Щ'], KeyP: ['п', 'П'], BracketLeft: ['х', 'Х'],
+  BracketRight: ['ъ', 'Ъ'], Backslash: ['\\', '/'],
+  KeyA: ['ф', 'Ф'], KeyS: ['ы', 'Ы'], KeyD: ['в', 'В'], KeyF: ['а', 'А'], KeyG: ['п', 'П'], KeyH: ['р', 'Р'],
+  KeyJ: ['о', 'О'], KeyK: ['л', 'Л'], KeyL: ['д', 'Д'], Semicolon: ['ж', 'Ж'], Quote: ['э', 'Э'],
+  KeyZ: ['я', 'Я'], KeyX: ['ч', 'Ч'], KeyC: ['с', 'С'], KeyV: ['м', 'М'], KeyB: ['и', 'И'], KeyN: ['т', 'Т'],
+  KeyM: ['ь', 'Ь'], Comma: ['б', 'Б'], Period: ['ю', 'Ю'], Slash: ['.', ','],
+};
+
+function key(down, qtKey, modifiers, text) {
+  const t = Buffer.from(text || '', 'utf8');
+  const b = Buffer.alloc(9 + t.length);
+  b[0] = down ? 1 : 0;
+  b.writeUInt32LE(qtKey >>> 0, 1);
+  b.writeUInt32LE(modifiers >>> 0, 5);
+  t.copy(b, 9);
+  send(T.KEY, b);
+}
+const nav = (action) => send(T.NAV, Buffer.from([action]));
+
+const DESK_CMD = {
+  Backspace: () => ALT_BACKSPACE,
+  ArrowUp: () => [QT_KEY.ArrowUp, ALT],
+  ArrowDown: () => [QT_KEY.Enter, 0],
+  BracketLeft: () => [QT_KEY.ArrowLeft, ALT],
+  BracketRight: () => [QT_KEY.ArrowRight, ALT],
+  Period: (e) => (e.shiftKey ? [KEY_H, CTRL] : [0, 0]),
+};
+
+const shotKeys = new Set();   // ⇧⌥3 / ⇧⌥4, ушедшие столу: их отпускание — тоже клавишей
+function onKey(e, down) {
+  if (off) {   // заставка: клавиша (не ⌘-сочетание окна и не один модификатор) — «стол сюда»
+    if (down && !e.metaKey && !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) {
+      e.preventDefault();
+      wake();
+    }
+    return;
+  }
+  // скриншот стола (docs/DESKTOP.md, «Скриншоты»): ⇧⌥3 — весь стол, ⇧⌥4 — область, как Shift+Alt+3/4 в НаомиОС.
+  // Цифрой по месту клавиши, а не символом раскладки (⌥⇧3 у Mac — «‹»); ⇧⌘3/4 Mac забирает себе
+  if (desktop() && (e.code === 'Digit3' || e.code === 'Digit4') &&
+      (down ? e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey : shotKeys.has(e.code))) {
+    e.preventDefault();
+    if (down) shotKeys.add(e.code); else shotKeys.delete(e.code);
+    key(down, e.code.charCodeAt(5), SHIFT | ALT, '');
+    return;
+  }
+  // столу Ctrl+буква или цифра (настоящий Ctrl Mac) — сочетанием, как ⌘ (а не буквой)
+  if (e.ctrlKey && !e.metaKey && desktop() && /^(Key[A-Z]|Digit[0-9])$/.test(e.code)) {
+    e.preventDefault();
+    key(down, e.code.charCodeAt(e.code.length - 1), CTRL | (e.shiftKey ? SHIFT : 0), '');
+    return;
+  }
+  if (e.metaKey) {
+    // свои сочетания; ⌘Q, ⌘W, ⌘R — меню окна; ⌘1 / ⌘2 — и в меню «Вид» (повтор безвреден: телефон тот же выбор
+    // не переключает)
+    if (['KeyQ', 'KeyW', 'KeyR', 'KeyH', 'KeyM'].includes(e.code)) return;
+    e.preventDefault();
+    if (!down) return;
+    if (e.code === 'Digit1') setMode('desktop');
+    else if (e.code === 'Digit2') setMode('phone');
+    else if (e.code === 'ArrowUp' && !desktop()) nav(NAV.HOME);
+    else if (e.code === 'ArrowDown' && !desktop()) nav(NAV.SHADE);
+    else if (e.code === 'KeyI') document.body.classList.toggle('hud');
+    else if (e.code === 'KeyV') {
+      // телефону — текст буфера Mac; столу — Ctrl+V с этим текстом: поле его напечатает, «Файлы» вставят файлы.
+      // Буфер — у главного процесса (в странице Electron модуля clipboard нет)
+      ipcRenderer.invoke('clipboard-text').then((text) => {
+        if (desktop()) { key(true, KEY_V, CTRL, text); key(false, KEY_V, CTRL, text); }
+        else if (text) { key(true, 0, 0, text); key(false, 0, 0, text); }
+      });
+    } else if (desktop() && DESK_CMD[e.code]) {
+      // сочетания Finder — клавишами «Файлов» НаомиОС: ⌘⌫ в корзину, ⌘↑ наверх, ⌘↓ открыть, ⌘[ ⌘] назад/вперёд,
+      // ⌘⇧. скрытые
+      const [k, m] = DESK_CMD[e.code](e);
+      if (k) { key(true, k, m, ''); key(false, k, m, ''); }
+    } else if (/^Key[A-Z]$/.test(e.code)) {
+      const k = e.code.charCodeAt(3);   // латинская буква клавиши — при любой раскладке
+      key(true, k, CTRL | (e.shiftKey ? SHIFT : 0), '');
+      key(false, k, CTRL | (e.shiftKey ? SHIFT : 0), '');
+    }
+    return;
+  }
+  e.preventDefault();
+  if (e.key === 'Escape') {   // телефону — «назад», столу — клавиша Esc
+    if (desktop()) key(down, 0x01000000, mods(e), '');
+    else if (down) nav(NAV.BACK);
+    return;
+  }
+  if (QT_KEY[e.key]) key(down, QT_KEY[e.key], mods(e), e.key === 'Enter' ? '\r' : e.key === 'Tab' ? '\t' : '');
+  else if (e.key.length === 1 || [...e.key].length === 1) {
+    // раскладка RU — своя (её держит окно): буква с физической клавиши; EN — как напечатал Mac
+    const ru = deskLayout === 1 ? RU_MAP[e.code] : null;
+    key(down, 0, 0, ru ? (e.shiftKey ? ru[1] : ru[0]) : e.key);
+  }
+}
+window.addEventListener('keydown', (e) => onKey(e, true));
+window.addEventListener('keyup', (e) => onKey(e, false));
+
+if (process.env.NAOMI_MIRROR_HUD) document.body.classList.add('hud');
+keepRoute();
+if (!trayOn) status('выключено — включить: значок в менюбаре');
+traySend();   // менюбар узнает начальное состояние (тумблер мог остаться выключенным)
