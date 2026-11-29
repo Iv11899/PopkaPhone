@@ -203,3 +203,251 @@ function cableUp() {
     s.on('timeout', () => { s.destroy(); done(false); });
   });
 }
+
+// Пути. Окно держит сразу два подключения к телефону — по кабелю и по Wi-Fi — с одним билетом сеанса (Join), и всё
+// идёт по обоим: каждый кадр телефон шлёт по всем путям (здесь берётся копия, пришедшая первой, повтор — по метке
+// захвата — выбрасывается), ввод отсюда — по всем живым путям в Input с номером (телефон выполняет один раз). Обрыв
+// пути ничего не прерывает: следующий кадр уже идёт по другому, в том же потоке, декодер его просто продолжает
+// (docs/STREAM.md, «Кабель или Wi-Fi»). Основной путь (active, сообщение Use) — для значка и цифр. Каждые 0,1 с (keepRoute):
+//  • кабель вынут (у Mac пропал адрес сети кабеля 10.77.0.x) — его путь закрыть, основной — Wi-Fi;
+//  • кабель вставлен (адрес появился, телефон по нему отвечает) — открыть путь по кабелю и, как заговорил, основной — он;
+//  • основной молчит (пинг — каждые 0,1 с; по кабелю ответ — за 1–2 мс, тишина 0,3 с — обрыв; по Wi-Fi бывают
+//    всплески до 0,1 с, там — 0,6 с), а другой живой — основной он. macOS убирает адрес вынутого кабеля не сразу
+//    (≈ 0,8 с), но кадры и ввод всё это время и так шли по обоим путям.
+// По чему идёт на самом деле, говорит телефон (Route: интерфейс, на который пришло подключение, — по его ядру), — это и в
+// заголовке окна, и значком на панели стола.
+const TOKEN = crypto.randomBytes(8);     // билет сеанса: у окна свой
+const ONLY_WIFI = process.env.NAOMI_MIRROR_VIA === 'wifi';   // только по Wi-Fi (кабель тоже подключён)
+// «Wi-Fi» — два пути: через Tailscale (работает из любой сети) и напрямую по домашней, её адресу от роутера
+// (private/device.json, lan_ip): короче и не зависит от Tailscale на Mac, который бывает отломан другим VPN'ом.
+// Дома выбирается домашняя, вне дома (она молчит) — Tailscale.
+const paths = new Map();                 // 'кабель' | 'wi-fi' | 'дом.сеть' → подключение (процесс ssh)
+let active = null;                       // путь видео и ввода
+const retryAt = { 'кабель': 0, 'wi-fi': 0, 'дом.сеть': 0 };
+let lanDeadTil = 0;                  // домашняя сеть молчала (Mac не дома): не долбимся в неё, пока ходит Tailscale
+const lastErr = {};                // путь → последняя строка stderr ssh: если связи нет долго, показываем её в статусе
+const lastHost = {};               // путь → куда подключались (для строки ошибки: видно, по какому адресу отказ)
+let probing = false;
+let off = false;                         // телефон сказал: трансляция выключена (Switch 0) — ждём на одном тихом пути
+
+// тумблер менюбара (main.js): «Подключено». Выключен — ни одного пути к телефону (он не тратит батарею на сеанс
+// и кодер), окно — заставка с часами. Включён (умолчание) — связь как всегда, и стол просим сюда сами (авто-Wake:
+// как щелчок по заставке, только без щелчка). Помнится между запусками.
+let trayOn = (() => { try { return localStorage.getItem('naomi.trayOn') !== '0'; } catch { return true; } })();
+let showInfo = null;                     // последний Show телефона: {live: [id экранов со столом], main, desk}
+
+function traySend() {
+  ipcRenderer.send('tray-state', {
+    on: trayOn, via, mode, off,
+    liveMac: !!(showInfo && Array.isArray(showInfo.live) && showInfo.live.includes(SCREEN_ID)),
+    desk: showInfo ? (showInfo.desk ? 1 : 0) : null,
+  });
+}
+
+function setTrayOn(on) {
+  if (trayOn === on) return;
+  trayOn = on;
+  try { localStorage.setItem('naomi.trayOn', on ? '1' : '0'); } catch {}
+  if (!on) {
+    paths.forEach((p) => { p.dropped = true; p.kill(); });
+    paths.clear();
+    active = null;
+    lostSince = 0;
+    showVia();
+    status('выключено — включить: значок в менюбаре');
+    splash(true, 250, 180);
+  } else {
+    status('');
+    retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+    keepRoute();
+  }
+  traySend();
+}
+ipcRenderer.on('desk', (_e, on) => setTrayOn(!!on));
+ipcRenderer.on('reconnect', () => {
+  paths.forEach((p) => { p.dropped = true; p.kill(); });
+  paths.clear();
+  active = null;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+  keepRoute();
+});
+
+function wifiHost() {
+  try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'private', 'device.json'), 'utf8')).wifi_ip; } catch { return null; }
+}
+
+function lanHost() {   // адрес телефона в домашней сети (выдал роутер)
+  try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'private', 'device.json'), 'utf8')).lan_ip; } catch { return null; }
+}
+
+// Свежий адрес телефона в домашней сети — по mDNS (на телефоне avahi «ubuntu-phablet.local»): роутер мог выдать
+// другой, а по чужому адресу отвечает чужая машина (тогда ssh честно скажет «host key verification failed»).
+// mDNS не прошёл (Mac в другой сети, VPN режет) — запасной адрес из device.json. Ответ помним минуту.
+let lanIp = null, lanIpAt = 0, lanResolving = false;
+const lanKnown = () => lanIp || lanHost();
+function lanHostFresh(cb) {
+  if (lanIp && Date.now() - lanIpAt < 60000) return cb(lanIp);
+  if (lanResolving) return;
+  lanResolving = true;
+  if (os.platform() !== 'darwin') { lanResolving = false; return cb(lanHost()); }
+  execFile('/usr/bin/dns-sd', ['-G', 'v4', 'ubuntu-phablet.local'], { timeout: 2500 }, (_err, out) => {
+    lanResolving = false;
+    const ips = (out || '').match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) || [];
+    const ip = ips.find((a) => !a.startsWith('169.254.'));
+    if (ip) { lanIp = ip; lanIpAt = Date.now(); }
+    cb(lanIp || lanHost());
+  });
+}
+
+function cableLink() {   // у Mac есть адрес сети кабеля: кабель вставлен, телефон раздал адрес
+  return Object.values(os.networkInterfaces()).flat().some((a) => a && a.family === 'IPv4' && a.address.startsWith('10.77.0.'));
+}
+
+function open(way, use, host) {
+  host = host || (way === 'кабель' ? CABLE : way === 'wi-fi' ? wifiHost() : lanKnown());
+  if (!host) return;
+  lastHost[way] = host;
+  const quiet = off;   // тихий путь: SSH проверяет связь раз в 30 с, а не раз в 2 с — Wi-Fi телефона не будится зря
+  const me = spawn('ssh', [
+    '-i', path.join(SSH_DIR, 'naomiphone_ed25519'),
+    '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+    '-o', `ServerAliveInterval=${quiet ? PARKED_PING_MS / 1000 : 2}`, '-o', 'ServerAliveCountMax=3',
+    '-o', `UserKnownHostsFile=${path.join(SSH_DIR, 'known_hosts')}`, '-o', 'HostKeyAlias=naomiphone',
+    '-W', `127.0.0.1:${PORT}`, `phablet@${host}`,
+  ]);
+  Object.assign(me, { way, inbuf: Buffer.alloc(0), lastData: 0, ready: false, route: 0, rtt: 0, quiet, opened: Date.now() });
+  paths.set(way, me);
+  me.stdin.on('error', () => {});   // путь оборвался — пишем в закрытую трубу: не страшно, он закроется
+  me.stdout.on('data', (d) => {
+    me.lastData = Date.now();
+    me.ready = true;
+    delete lastErr[way];
+    onData(me, d);
+  });
+  me.stderr.on('data', (d) => {
+    const line = d.toString().trim().split('\n').pop();
+    console.warn(`ssh (${way}):`, line);
+    if (line) lastErr[way] = line;
+  });
+  me.on('exit', () => {
+    if (paths.get(way) === me) paths.delete(way);
+    if (!me.dropped) retryAt[way] = Date.now() + 1500;   // закрыли сами (Switch) — заново сразу
+    if (way === 'дом.сеть' && !me.ready && !me.dropped) {
+      lanDeadTil = Date.now() + 20000;   // не дома: дальше — Tailscale
+      lanIp = null;   // адрес мог быть чужим (host key failed) — в следующий раз спросить mDNS заново
+    }
+    if (active === me) {
+      active = null;
+      showVia();
+    }
+  });
+  const join = Buffer.alloc(9);
+  TOKEN.copy(join, 0);
+  join[8] = use ? 1 : 0;
+  sendOn(me, T.JOIN, join);
+  sendOn(me, T.SCREENS, screensJson());   // кто мы и какой у нас экран — вторым словом каждого пути, и тихого
+  if (use && !quiet) {
+    setActive(me);
+    // HEVC, как у приставки: стол один на всех, кодер у телефона один (docs/SCREENS.md); частота — экрана Mac
+    send(T.WANT, Buffer.from(JSON.stringify({ codec: 'hevc', fps: screenHz(), lock: true })));
+    syncDesk(true);   // форма стола — раньше выбора стола: телефон пришлёт один Hello уже нужного размера
+    send(T.MODE, Buffer.from([mode === 'desktop' ? 1 : 0]));
+    send(T.LAYOUT, Buffer.from([deskLayout]));   // раскладка клавиатуры стола — её держит это окно (Layout)
+  }
+  pingOn(me);
+}
+
+// Экран этого окна для «Экранов» телефона (Screens): id — один на этот Mac, размер — окна в пикселях
+const SCREEN_ID = os.platform() === 'darwin' ? 'mac' : 'linux';
+function screensJson() {
+  return Buffer.from(JSON.stringify({
+    viewer: SCREEN_ID,
+    wall: wallHash,
+    screens: [{ id: SCREEN_ID, name: os.platform() === 'darwin' ? 'Mac' : 'Linux', kind: 'window',
+      w: Math.round(innerWidth * devicePixelRatio), h: Math.round(innerHeight * devicePixelRatio) }],
+  }));
+}
+// частота стола, когда главный экран — это окно: частота экрана Mac, но не больше 60 (стол и кодер настроены под 60)
+const SCREEN_HZ = Math.min(60, Math.max(30, Math.round(ipcRenderer.sendSync('screen-hz'))));
+const screenHz = () => SCREEN_HZ;
+
+function setActive(me) {
+  active = me;
+  pongs = [];          // задержка — уже этого пути (сдвиг часов остаётся: часы телефона те же)
+  showVia();
+  console.log(`связь: ${me.way}`);
+}
+
+function use(me) {
+  if (active === me) return;
+  sendOn(me, T.USE);
+  setActive(me);
+}
+
+// по чему идёт: со слов телефона (Route), пока он не сказал — как подключались
+function currentVia() {
+  if (!active) return '';
+  return active.route === 1 ? 'кабель' : active.route === 2 ? 'wi-fi' : active.way;
+}
+let shownVia = null;
+function showVia() {
+  via = currentVia();
+  if (via === shownVia) return;
+  shownVia = via;
+  ipcRenderer.send('via', via);
+  checkAwdl();
+  traySend();
+}
+
+// Стол на это окно не выведен (или выключен) либо выведен (Switch): все пути закрыть — откроются заново, тихим или
+// обычными. Не выведен — заставка (стол ушёл с экрана сам — часы и обои уже проявились по меткам Away: это не меняется)
+function setOff(on) {
+  if (on === off && on) return;
+  off = on;
+  console.log(on ? 'телефон: стол сюда не выведен — заставка, жду тихо' : 'телефон: стол выведен сюда — подключаюсь');
+  paths.forEach((p) => { p.dropped = true; p.kill(); });
+  paths.clear();
+  active = null;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+  showVia();
+  status('');
+  if (on) {
+    clearTimeout(clockLater);
+    entering = false;
+    splash(true, wallOn ? 0 : 250, clockOn ? 0 : 180);
+  }
+  traySend();
+}
+
+// «Стол сюда» (Wake): щелчок или клавиша на заставке — по тихому пути; что это значит (включить, перенести, добавить),
+// решает телефон (docs/SCREENS.md, «Пробуждение»)
+let wakeAt = 0;
+function wake() {
+  if (!off) return false;
+  if (Date.now() - wakeAt < 1000) return true;
+  const p = [...paths.values()].find((x) => x.ready);
+  if (!p) return true;
+  wakeAt = Date.now();
+  sendOn(p, T.WAKE, Buffer.from(SCREEN_ID));
+  console.log('щелчок на заставке — прошу стол сюда');
+  return true;
+}
+
+// Авто-Wake (тумблер менюбара «Подключено»): щелчок по заставке не нужен — стол просим сами. Заставка (Switch 0,
+// стол выключен или выведен не сюда) — Wake по тихому пути раз в 5 с, пока телефон не включит; сеанс идёт, но среди
+// показывающих нашего экрана нет (Show) — Wake в сеанс, не чаще раза в 10 с. Выключили тумблер — не будим вовсе.
+let autoWakeAt = 0;
+setInterval(() => {
+  if (!trayOn) return;
+  const p = [...paths.values()].find((x) => x.ready);
+  if (!p) return;
+  if (off) {
+    if (Date.now() - wakeAt > 5000) wake();
+    return;
+  }
+  if (showInfo && showInfo.desk && !(Array.isArray(showInfo.live) && showInfo.live.includes(SCREEN_ID))
+      && Date.now() - autoWakeAt > 10000) {
+    autoWakeAt = Date.now();
+    sendOn(p, T.WAKE, Buffer.from(SCREEN_ID));
+  }
+}, 2000);
