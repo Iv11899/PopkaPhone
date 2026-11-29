@@ -30,6 +30,9 @@ const ROOT = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'home.json'), 'utf8')).root; } catch { return path.resolve(__dirname, '..'); }
 })();
 const SSH_DIR = path.join(ROOT, 'private', 'ssh');
+// ssh отказывается от ключа со «слишком открытыми» правами (после копирования/распаковки пакета бывает) — чиним сами,
+// иначе связь молча не поднимается и в окне вечное «подключаюсь…»
+try { fs.chmodSync(path.join(SSH_DIR, 'naomiphone_ed25519'), 0o600); } catch {}
 const CABLE = '10.77.0.1';
 const PORT = 8478;
 const T = { HELLO: 1, VIDEO: 2, PONG: 3, ROUTE: 4, SWITCH: 9, PING: 10, TOUCH: 11, SCROLL: 12, KEY: 13, KEYFRAME: 14,
@@ -218,6 +221,7 @@ const ONLY_WIFI = process.env.NAOMI_MIRROR_VIA === 'wifi';   // только п�
 const paths = new Map();                 // 'кабель' | 'wi-fi' → подключение (процесс ssh)
 let active = null;                       // путь видео и ввода
 const retryAt = { 'кабель': 0, 'wi-fi': 0 };
+const lastErr = {};                // путь → последняя строка stderr ssh: если связи нет долго, показываем её в статусе
 let probing = false;
 let off = false;                         // телефон сказал: трансляция выключена (Switch 0) — ждём на одном тихом пути
 
@@ -288,9 +292,14 @@ function open(way, use) {
   me.stdout.on('data', (d) => {
     me.lastData = Date.now();
     me.ready = true;
+    delete lastErr[way];
     onData(me, d);
   });
-  me.stderr.on('data', (d) => console.warn(`ssh (${way}):`, d.toString().trim()));
+  me.stderr.on('data', (d) => {
+    const line = d.toString().trim().split('\n').pop();
+    console.warn(`ssh (${way}):`, line);
+    if (line) lastErr[way] = line;
+  });
   me.on('exit', () => {
     if (paths.get(way) === me) paths.delete(way);
     if (!me.dropped) retryAt[way] = Date.now() + 1500;   // закрыли сами (Switch) — заново сразу
@@ -443,7 +452,9 @@ async function keepRoute() {
   else if (!lostSince) lostSince = now;
   else if (now - lostSince > 1500 && !wallOn) splash(true, 500, 180);
   if (!paths.size) {
-    status(shown ? 'нет связи — переподключаюсь' : 'подключаюсь…');
+    const err = lastErr[link ? 'кабель' : 'wi-fi'] || lastErr['wi-fi'] || lastErr['кабель'];
+    status(err && lostSince && now - lostSince > 4000 ? `ssh: ${err.slice(0, 120)}`
+      : shown ? 'нет связи — переподключаюсь' : 'подключаюсь…');
     if (probing) return;
     if (link && now >= retryAt['кабель']) {
       probing = true;

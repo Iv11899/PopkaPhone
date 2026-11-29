@@ -1,7 +1,7 @@
 {
   "name": "naomiphone-mirror",
   "productName": "NaomiPhone Mirror",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Экран НаомиФона в окне на Mac или Linux: видео с телефона, мышь, трекпад и клавиатура — ему",
   "main": "main.js",
   "private": true,
