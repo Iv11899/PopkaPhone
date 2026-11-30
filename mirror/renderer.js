@@ -1,8 +1,10 @@
 // НаомиФон Mirror — страница окна (docs/STREAM.md, «Окно на Mac»; рабочий стол — docs/DESKTOP.md):
 //  • что смотреть — рабочий стол (по умолчанию: второй экран телефона, 16:9, мышь как мышь) или экран телефона
 //    (мышь как палец); ⌘1 / ⌘2 (меню «Вид»), выбор помнится;
-//  • связь — `ssh -W 127.0.0.1:8478` на телефон ключом разработчика (private/ssh), сразу два пути — по кабелю и по
-//    Wi-Fi, видео по одному; кабель вставили или вынули — переход без шва (keepRoute, «Пути» ниже);
+//  • связь — `ssh -W 127.0.0.1:8478` на телефон ключом разработчика (private/ssh), пути — по кабелю, по домашней
+//    сети (mDNS) и через Tailscale; видео по одному, обрыв любого — переход без шва (keepRoute, «Пути» ниже);
+//    VPN с TUN забирает маршруты Tailscale — тогда тот же Tailscale, но через SOCKS5-прокси tailscaled
+//    (путь «через VPN», мимо системных маршрутов);
 //    служба трансляции слушает только у себя, открытого порта у телефона нет;
 //  • видео — H.264 Annex B, аппаратный декодер (WebCodecs → VideoToolbox на Mac), кадр — на холст в обновление
 //    экрана, каждый в своё (после провала связи — догоняет, не больше чем на 3 кадра);
@@ -218,12 +220,15 @@ function cableUp() {
 // заголовке окна, и значком на панели стола.
 const TOKEN = crypto.randomBytes(8);     // билет сеанса: у окна свой
 const ONLY_WIFI = process.env.NAOMI_MIRROR_VIA === 'wifi';   // только по Wi-Fi (кабель тоже подключён)
-// «Wi-Fi» — два пути: через Tailscale (работает из любой сети) и напрямую по домашней, её адресу от роутера
-// (private/device.json, lan_ip): короче и не зависит от Tailscale на Mac, который бывает отломан другим VPN'ом.
-// Дома выбирается домашняя, вне дома (она молчит) — Tailscale.
-const paths = new Map();                 // 'кабель' | 'wi-fi' | 'дом.сеть' → подключение (процесс ssh)
+// «Wi-Fi» — три пути: напрямую по домашней сети (её адресу от роутера, свежий — по mDNS; короче всех и не зависит
+// от Tailscale на Mac), через Tailscale напрямую (работает из любой сети) и через Tailscale поверх SOCKS5
+// («через VPN»): ssh идёт в прокси самого tailscaled (127.0.0.1:1055), а тот гоняет трафик внутри себя по
+// физической сети — системные маршруты не нужны, поэтому путь живёт и при включённом VPN с TUN, который
+// забирает 100.64.0.0/10. Дома выбирается домашняя; прямой Tailscale молчит (2 неудачи) — «через VPN».
+const paths = new Map();                 // 'кабель' | 'wi-fi' | 'дом.сеть' | 'через VPN' → подключение (процесс ssh)
 let active = null;                       // путь видео и ввода
-const retryAt = { 'кабель': 0, 'wi-fi': 0, 'дом.сеть': 0 };
+const retryAt = { 'кабель': 0, 'wi-fi': 0, 'дом.сеть': 0, 'через VPN': 0 };
+let wifiFails = 0;                   // прямой путь Tailscale отвалился столько раз подряд (VPN съел маршрут 100.64/10)
 let lanDeadTil = 0;                  // домашняя сеть молчала (Mac не дома): не долбимся в неё, пока ходит Tailscale
 const lastErr = {};                // путь → последняя строка stderr ssh: если связи нет долго, показываем её в статусе
 const lastHost = {};               // путь → куда подключались (для строки ошибки: видно, по какому адресу отказ)
@@ -258,7 +263,7 @@ function setTrayOn(on) {
     splash(true, 250, 180);
   } else {
     status('');
-    retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+    retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = retryAt['через VPN'] = 0;
     keepRoute();
   }
   traySend();
@@ -268,7 +273,7 @@ ipcRenderer.on('reconnect', () => {
   paths.forEach((p) => { p.dropped = true; p.kill(); });
   paths.clear();
   active = null;
-  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = retryAt['через VPN'] = 0;
   keepRoute();
 });
 
@@ -303,8 +308,25 @@ function cableLink() {   // у Mac есть адрес сети кабеля: к
   return Object.values(os.networkInterfaces()).flat().some((a) => a && a.family === 'IPv4' && a.address.startsWith('10.77.0.'));
 }
 
+// SOCKS5-прокси самого tailscaled на этом Mac — путь «через VPN»: VPN-TUN забирает маршрут 100.64.0.0/10, и прямой
+// ssh на адрес Tailscale виснет (Operation timed out), а прокси живёт внутри tailscaled и ходит по физической сети
+// мимо системных маршрутов. Включается один раз: tailscale up --socks5-server=localhost:1055 (см. ЗАПУСК.md).
+// Порт проверяем, только когда прямой путь уже дважды не ответил; ответ помним полминуты.
+const SOCKS = { host: '127.0.0.1', port: 1055 };
+let socksOk = false, socksAt = 0, socksProbing = false;
+function socksProbe(cb) {
+  if (Date.now() - socksAt < 30000) return cb(socksOk);
+  if (socksProbing) return;
+  socksProbing = true;
+  const s = net.connect({ host: SOCKS.host, port: SOCKS.port, timeout: 500 });
+  const done = (ok) => { socksProbing = false; socksOk = ok; socksAt = Date.now(); s.destroy(); cb(ok); };
+  s.on('connect', () => done(true));
+  s.on('error', () => done(false));
+  s.on('timeout', () => done(false));
+}
+
 function open(way, use, host) {
-  host = host || (way === 'кабель' ? CABLE : way === 'wi-fi' ? wifiHost() : lanKnown());
+  host = host || (way === 'кабель' ? CABLE : way === 'дом.сеть' ? lanKnown() : wifiHost());
   if (!host) return;
   lastHost[way] = host;
   const quiet = off;   // тихий путь: SSH проверяет связь раз в 30 с, а не раз в 2 с — Wi-Fi телефона не будится зря
@@ -313,6 +335,7 @@ function open(way, use, host) {
     '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
     '-o', `ServerAliveInterval=${quiet ? PARKED_PING_MS / 1000 : 2}`, '-o', 'ServerAliveCountMax=3',
     '-o', `UserKnownHostsFile=${path.join(SSH_DIR, 'known_hosts')}`, '-o', 'HostKeyAlias=naomiphone',
+    ...(way === 'через VPN' ? ['-o', `ProxyCommand=nc -x ${SOCKS.host}:${SOCKS.port} -X 5 %h %p`] : []),
     '-W', `127.0.0.1:${PORT}`, `phablet@${host}`,
   ]);
   Object.assign(me, { way, inbuf: Buffer.alloc(0), lastData: 0, ready: false, route: 0, rtt: 0, quiet, opened: Date.now() });
@@ -322,6 +345,7 @@ function open(way, use, host) {
     me.lastData = Date.now();
     me.ready = true;
     delete lastErr[way];
+    if (way === 'wi-fi') wifiFails = 0;   // прямой Tailscale заговорил — VPN маршруты больше не крадёт
     onData(me, d);
   });
   me.stderr.on('data', (d) => {
@@ -332,6 +356,8 @@ function open(way, use, host) {
   me.on('exit', () => {
     if (paths.get(way) === me) paths.delete(way);
     if (!me.dropped) retryAt[way] = Date.now() + 1500;   // закрыли сами (Switch) — заново сразу
+    if (way === 'wi-fi' && !me.ready && !me.dropped) wifiFails++;   // прямой Tailscale молчит: вероятно, VPN съел маршрут
+    if (way === 'через VPN' && me.ready) wifiFails = 0;   // обход работал и умер — вдруг VPN выключен: дать прямому шанс
     if (way === 'дом.сеть' && !me.ready && !me.dropped) {
       lanDeadTil = Date.now() + 20000;   // не дома: дальше — Tailscale
       lanIp = null;   // адрес мог быть чужим (host key failed) — в следующий раз спросить mDNS заново
@@ -387,6 +413,7 @@ function use(me) {
 // по чему идёт: со слов телефона (Route), пока он не сказал — как подключались
 function currentVia() {
   if (!active) return '';
+  if (active.way === 'через VPN') return 'через VPN';   // телефон видит лишь Tailscale-интерфейс, прокси ему не виден
   return active.route === 1 ? 'кабель' : active.route === 2 ? 'wi-fi' : active.way;
 }
 let shownVia = null;
@@ -408,7 +435,7 @@ function setOff(on) {
   paths.forEach((p) => { p.dropped = true; p.kill(); });
   paths.clear();
   active = null;
-  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = 0;
+  retryAt['кабель'] = retryAt['wi-fi'] = retryAt['дом.сеть'] = retryAt['через VPN'] = 0;
   showVia();
   status('');
   if (on) {
@@ -476,11 +503,13 @@ async function keepRoute() {
     if (paths.size || probing) return;
     const way = link ? 'кабель' : lanKnown() && now >= lanDeadTil ? 'дом.сеть' : 'wi-fi';
     if (now >= retryAt[way] && (way === 'кабель' || (way === 'дом.сеть' ? lanKnown() : wifiHost()))) {
-      if (way !== 'дом.сеть') open(way, false);
-      else {
+      if (way === 'дом.сеть') {
         retryAt['дом.сеть'] = now + 1500;
         lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', false, ip); });
-      }
+      } else if (way === 'wi-fi' && wifiFails >= 2 && now >= retryAt['через VPN']) {   // VPN режет прямой Tailscale — тихий путь через SOCKS5
+        retryAt['wi-fi'] = now + 1500;
+        socksProbe((ok) => { if (!paths.size) open(ok ? 'через VPN' : 'wi-fi', false); });
+      } else open(way, false);
     }
     return;
   }
@@ -491,8 +520,8 @@ async function keepRoute() {
   else if (!lostSince) lostSince = now;
   else if (now - lostSince > 1500 && !wallOn) splash(true, 500, 180);
   if (!paths.size) {
-    const err = lastErr[link ? 'кабель' : 'дом.сеть'] || lastErr['дом.сеть'] || lastErr['wi-fi'] || lastErr['кабель'];
-    const ehost = lastHost[link ? 'кабель' : 'дом.сеть'] || lastHost['дом.сеть'] || lastHost['wi-fi'] || lastHost['кабель'];
+    const err = lastErr[link ? 'кабель' : 'дом.сеть'] || lastErr['дом.сеть'] || lastErr['wi-fi'] || lastErr['через VPN'] || lastErr['кабель'];
+    const ehost = lastHost[link ? 'кабель' : 'дом.сеть'] || lastHost['дом.сеть'] || lastHost['wi-fi'] || lastHost['через VPN'] || lastHost['кабель'];
     status(err && lostSince && now - lostSince > 4000 ? `ssh ${ehost ? `${ehost}: ` : ''}${err.slice(0, 105)}`
       : shown ? 'нет связи — переподключаюсь' : 'подключаюсь…');
     if (probing) return;
@@ -510,9 +539,11 @@ async function keepRoute() {
       lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', true, ip); });
       return;
     }
-    if (!paths.size && now >= retryAt['wi-fi']) {
-      if (wifiHost()) open('wi-fi', true);
-      else status('телефона не видно');
+    if (!paths.size && now >= retryAt['wi-fi'] && now >= retryAt['через VPN']) {
+      if (!wifiHost()) status('телефона не видно');
+      else if (wifiFails >= 2)   // прямой Tailscale дважды молчал (VPN съел маршрут) — тот же адрес, но через SOCKS5 tailscaled
+        socksProbe((ok) => { if (!paths.size) open(ok ? 'через VPN' : 'wi-fi', true); });
+      else open('wi-fi', true);
     }
     return;
   }
@@ -525,23 +556,33 @@ async function keepRoute() {
       if (ok && cableLink() && !paths.has('кабель')) open('кабель', false);
       else retryAt['кабель'] = Date.now() + 1500;
     }
-    if (!ONLY_WIFI && !paths.has('wi-fi') && !paths.has('дом.сеть') && now >= retryAt['wi-fi'] && wifiHost()) open('wi-fi', false);
+    if (!ONLY_WIFI && !paths.has('wi-fi') && !paths.has('дом.сеть') && !paths.has('через VPN') && now >= retryAt['wi-fi'] && now >= retryAt['через VPN'] && wifiHost()) {
+      if (wifiFails >= 2) {   // запасной — сразу через SOCKS5: прямой Tailscale под VPN'ом всё равно молчит
+        retryAt['wi-fi'] = now + 1500;
+        socksProbe((ok) => { if (ok && !paths.has('через VPN')) open('через VPN', false); });
+      } else open('wi-fi', false);
+    }
     // связь держится на Tailscale, а Mac, может, уже дома — домашняя сеть лучше: запасной путь по ней, станет основным
-    if (!ONLY_WIFI && active.way === 'wi-fi' && lanKnown() && !paths.has('дом.сеть') && now >= lanDeadTil && now >= retryAt['дом.сеть']) {
+    if (!ONLY_WIFI && (active.way === 'wi-fi' || active.way === 'через VPN') && lanKnown() && !paths.has('дом.сеть') && now >= lanDeadTil && now >= retryAt['дом.сеть']) {
       retryAt['дом.сеть'] = now + 1500;
       lanHostFresh((ip) => { if (ip && !paths.has('дом.сеть')) open('дом.сеть', false, ip); });
     }
   }
-  // видео — по кабелю, когда он живой; затем — по домашней сети; иначе — по живому
-  const c = paths.get('кабель'), w = paths.get('wi-fi'), l = paths.get('дом.сеть');
-  const best = alive(c) ? c : alive(l) ? l : alive(w) ? w : null;
+  // видео — по кабелю, когда он живой; затем — по домашней сети; затем — по Tailscale; иначе — по живому
+  const c = paths.get('кабель'), w = paths.get('wi-fi'), l = paths.get('дом.сеть'), s = paths.get('через VPN');
+  const best = alive(c) ? c : alive(l) ? l : alive(w) ? w : alive(s) ? s : null;
   if (best && best !== active && (best === c || best === l || !alive(active))) use(best);
   else if (!active) {
-    const any = [c, l, w].find((p) => p && p.ready);
+    const any = [c, l, w, s].find((p) => p && p.ready);
     if (any) use(any);
   }
-  // видео пошло по домашней сети — Tailscale-путь закрыть: два потока по одному радио — лишние рывки
-  if (l && alive(l) && w) { w.dropped = true; paths.delete('wi-fi'); w.kill(); }
+  // видео пошло по домашней сети — пути через Tailscale закрыть: лишний поток по тому же радио — лишние рывки
+  if (l && alive(l)) {
+    if (w) { w.dropped = true; paths.delete('wi-fi'); w.kill(); }
+    if (s) { s.dropped = true; paths.delete('через VPN'); s.kill(); }
+  }
+  // прямой Tailscale заговорил — обход через SOCKS5 больше не нужен: закрыть, основной станет прямой
+  if (w && alive(w) && s) { s.dropped = true; paths.delete('через VPN'); s.kill(); }
 }
 setInterval(keepRoute, 100);
 setInterval(() => paths.forEach((p) => { if (!p.quiet) pingOn(p); }), 100);
